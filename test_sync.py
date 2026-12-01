@@ -60,7 +60,7 @@ def test():
         select("a");new=add("delayed first");sync();edit(new,"delayed second");sync()
         additions=[p for p in share.glob("tm-event-*.json") if not (remote/p.name).exists()]
         import json
-        second=next(p for p in additions if any(v["body"] and v["entity"]=="task:"+str(new) and v["body"]["task"]["title"]=="delayed second" for v in json.loads(p.read_text())["versions"]))
+        second=next(p for p in additions if any(v["body"] and v["entity"]=="task:"+str(new) and v["body"]["task"]["title"]=="delayed second" for v in json.loads(p.read_text(encoding="utf-8"))["versions"]))
         shutil.copy2(second,remote/second.name);select("c")
         x=api.sync_request({"op":"now"});assert x["error"];assert not q("SELECT * FROM tasks WHERE id=?",(new,))
         for p in additions: shutil.copy2(p,remote/p.name)

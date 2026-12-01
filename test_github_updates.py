@@ -3,7 +3,7 @@ import contextlib, io, json, os, shutil, socket, subprocess, sys, tempfile, urll
 from pathlib import Path
 import updates as u
 HERE=Path(__file__).resolve().parent
-CURRENT=json.loads((HERE/"version.json").read_text())["version"]
+CURRENT=json.loads((HERE/"version.json").read_text(encoding="utf-8"))["version"]
 NEXT="5.5.1" if CURRENT=="5.5.0" else ".".join(CURRENT.split(".")[:2]+[str(int(CURRENT.split(".")[2])+1)])
 BAD=".".join(NEXT.split(".")[:2]+[str(int(NEXT.split(".")[2])+1)])
 def release(v,broken=False):
@@ -59,7 +59,7 @@ def unit():
         with zipfile.ZipFile(bad,"w") as z:z.writestr("../escape.py","bad")
         reject(lambda:u.stage(p,bad.getvalue()))
         dest=u.stage(p,raw);assert u.stage(p,raw)==dest
-        (dest/"app.js").write_text("corrupt");reject(lambda:u.stage(p,raw))
+        (dest/"app.js").write_text("corrupt", encoding="utf-8");reject(lambda:u.stage(p,raw))
         assert u.config(p)["automatic"];u.save_config(p,False);assert not u.config(p)["automatic"]
     print("PASS: RSA signature, tampering, wrong key, mock GitHub, downgrade, safe staging, opt-out")
 def live():
@@ -80,7 +80,7 @@ def live():
             (m/"latest.json").write_bytes(u.jsonbytes({"tag_name":"v"+v,"draft":False,"prerelease":False,"assets":[{"name":"release.zip"},{"name":"release.zip.sig"}]}))
         def run(*args,ok=True):
             x=subprocess.run([sys.executable,str(r/"controller.pyw"),*args],env=env,timeout=70,capture_output=True)
-            if ok and x.returncode:raise AssertionError((r/"controller.log").read_text())
+            if ok and x.returncode:raise AssertionError((r/"controller.log").read_text(encoding="utf-8"))
             if not ok:assert x.returncode
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         def get(path):
