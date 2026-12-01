@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="5.7.0";
+const VERSION="5.7.1";
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
 const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){b.title=title;b.setAttribute("aria-label",title)}return b};

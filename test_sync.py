@@ -209,7 +209,42 @@ def test_duplicate_task():
             api.DATA,api.DB,api.today,api.now=original
     print("PASS: task duplication, relative dates, independent reminder, validation, journal, sync and undo.")
 
+def test_install_order():
+    """A fresh local installation may precede cloud initialization and delivery."""
+    original=api.DATA,api.DB
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d); one=p/"cloud-one"; two=p/"cloud-two"; one.mkdir(); two.mkdir()
+            def select(n):
+                api.DATA=p/n; api.DB=api.DATA/"tasks.sqlite3"; api.init()
+            def conf(path,create=False):
+                return api.sync_request(dict(op="configure",enabled=True,path=str(path),interval=60,startup=True,mode="auto",allow_create=create))
+            select("second")
+            with contextlib.closing(api.connect()) as db:
+                assert not db.execute("SELECT 1 FROM tasks").fetchone()
+            try: conf(two)
+            except ValueError: pass
+            else: raise AssertionError("Empty folder accepted without confirmation")
+            with contextlib.closing(api.connect()) as db:
+                assert not eng.get(db,"workspace")
+            select("first")
+            with contextlib.closing(api.connect()) as db, db:
+                api.rollover(db)
+                api.dispatch(db,dict(action="task_add",title="existing",category_id=1,planned=api.today(),priority="normal",notes="",deadline=None,reminder_at=None))
+                api.sync_capture(db)
+            assert not conf(one,True)["error"]
+            for f in one.iterdir(): shutil.copy2(f,two/f.name)
+            select("second")
+            assert not conf(two)["error"]
+            with contextlib.closing(api.connect()) as db:
+                assert db.execute("SELECT title FROM tasks").fetchone()[0]=="existing"
+                assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+    finally:
+        api.DATA,api.DB=original
+    print("PASS: second installation before first export, safe empty folder, later join and import.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
     test_duplicate_task()
+    test_install_order()

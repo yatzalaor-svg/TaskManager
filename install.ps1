@@ -34,28 +34,29 @@ try {
   $python = Join-Path $runtime 'python.exe'
   $pythonw = Join-Path $runtime 'pythonw.exe'
   if (-not (Test-Path $pythonw) -or -not (Test-Path $python)) {
-    # Bundled runtime installer, no download needed for the EXE.
+    # The official EXE contains the full offline Python installer and the SHA-256
+    # of the exact binary whose Authenticode signature was verified in CI.
+    # No network request or online certificate-chain lookup is required here.
     $version='3.13.11'
     $installer=Join-Path $root "python-$version-amd64.exe"
-    $bundled = Join-Path $source "python-$version-amd64.exe"
-    if (Test-Path $bundled) { Copy-Item -LiteralPath $bundled -Destination $installer -Force }
-    if (-not (Test-Path $installer)) {
-      $partial=$installer+'.part'
-      try {
-        [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -UseBasicParsing -Uri "https://www.python.org/ftp/python/$version/python-$version-amd64.exe" -OutFile $partial
-        Move-Item -Force $partial $installer
-      } finally { if (Test-Path $partial) { Remove-Item -Force $partial } }
+    $bundled=Join-Path $source "python-$version-amd64.exe"
+    $digestFile=Join-Path $source 'python-runtime.sha256'
+    if (-not (Test-Path -LiteralPath $bundled -PathType Leaf) -or -not (Test-Path -LiteralPath $digestFile -PathType Leaf)) {
+      throw 'חסרים קובצי סביבת ההרצה. יש להשתמש בקובץ ההתקנה המלא מסוג EXE.'
     }
-    # Import the inbox module from the current PowerShell edition explicitly.
-    $securityModule = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
-    Import-Module -Name $securityModule -ErrorAction Stop
-    $sig=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $installer
-    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
-      Remove-Item -Force $installer
-      throw 'אימות חתימת מתקין Python נכשל. הקובץ לא הופעל.'
+    $expected=[IO.File]::ReadAllText($digestFile).Trim()
+    if ($expected -notmatch '^[0-9a-fA-F]{64}$') { throw 'קובץ אימות סביבת ההרצה אינו תקין.' }
+    Copy-Item -LiteralPath $bundled -Destination $installer -Force
+    $sha=[Security.Cryptography.SHA256]::Create()
+    $stream=[IO.File]::Open($installer,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try { $actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
+    finally { $stream.Dispose(); $sha.Dispose() }
+    if (-not [string]::Equals($actual,$expected,[StringComparison]::OrdinalIgnoreCase)) {
+      Remove-Item -LiteralPath $installer -Force
+      throw 'אימות תקינות מתקין Python נכשל. הקובץ לא הופעל.'
     }
-    $argsList=@('/quiet','InstallAllUsers=0',('TargetDir='+ (Quote $runtime)), 'Include_launcher=0','Include_tcltk=1','Include_pip=0','Include_test=0','Include_doc=0','Include_dev=0','Include_tools=0','Include_symbols=0','Shortcuts=0','AssociateFiles=0','PrependPath=0','AppendPath=0')
+    Write-Host 'Bundled Python runtime SHA-256 verified locally.'
+    $argsList=@('/quiet','InstallAllUsers=0',('TargetDir='+ (Quote $runtime)), 'Include_launcher=0','Include_tcltk=1','Include_pip=0','Include_test=0','Include_doc=0','Include_dev=0','Include_tools=0','Include_symbols=0','Include_debug=0','Shortcuts=0','AssociateFiles=0','PrependPath=0','AppendPath=0')
     $proc=Start-Process -FilePath $installer -ArgumentList $argsList -Wait -PassThru
     if ($proc.ExitCode -notin @(0,3010) -or -not (Test-Path $pythonw)) {
       throw "Python runtime installation failed (exit $($proc.ExitCode)). See install.log."

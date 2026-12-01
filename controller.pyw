@@ -117,7 +117,8 @@ def activate(raw,automatic=False):
     if live: stop(live)
     try:
         backup()
-        start(v,skip_update=automatic)
+        # Installation already contains a verified release. Do not contact GitHub during setup.
+        start(v,skip_update=True)
         point(v)
     except Exception:
         try:

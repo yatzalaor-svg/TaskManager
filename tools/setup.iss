@@ -34,6 +34,7 @@ Source: "..\dist\*.vbs"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteaf
 Source: "..\dist\*.url"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\install.ps1"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\python-3.13.11-amd64.exe"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
+Source: "..\dist\python-runtime.sha256"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 [Code]
 var
   InstallFailed: Boolean;
