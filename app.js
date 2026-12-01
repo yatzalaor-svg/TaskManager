@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="5.7.1";
+const VERSION="5.7.3";
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
 const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){b.title=title;b.setAttribute("aria-label",title)}return b};
@@ -341,30 +341,20 @@ function syncMessage(s){
  if(s.joining)return "ממתין לסנכרון ראשוני"+(s.error?" — "+s.error:"");
  if(!s.enabled)return "סנכרון כבוי";
  if(s.error)return "סנכרון לא הושלם — "+s.error;
- return (s.conflicts.length?"קיימות התנגשויות לבחירה. ":"")+(s.last?"סנכרון מקומי אחרון: "+fmtTime(s.last):"טרם בוצע סנכרון")+" · חבילות שטרם יוצאו: "+s.pending;
+ return (s.last?"סנכרון מקומי אחרון: "+fmtTime(s.last):"טרם בוצע סנכרון")+" · חבילות שטרם יוצאו: "+s.pending;
 }
 function renderSyncBadge(s){
  const b=$("syncBadge");b.hidden=!s?.workspace;
- b.textContent=s?.joining?"ממתין לסנכרון":!s?.enabled?"סנכרון כבוי":s.error?"⚠ סנכרון":s.conflicts.length?"⚠ התנגשויות":s.pending?"↻ ממתין":"↻ סנכרון";
- b.classList.toggle("sync-warning",!!(s?.error||s?.conflicts?.length));b.title=syncMessage(s);
+ b.textContent=s?.joining?"ממתין לסנכרון":!s?.enabled?"סנכרון כבוי":s.error?"⚠ סנכרון":s.pending?"↻ ממתין":"↻ סנכרון";
+ b.classList.toggle("sync-warning",!!s?.error);b.title=syncMessage(s);
 }
 function syncView(s,fill=false){
  if(fill){
-  $("syncEnabled").checked=s.enabled;$("syncPath").value=s.path;$("syncInterval").value=String(s.interval);$("syncStartup").checked=s.startup;
+  $("syncEnabled").checked=s.enabled;$("syncPath").value=s.path;$("syncInterval").value=String(s.interval);$("syncStartup").checked=s.startup;$("syncPolicy").value=s.conflict_policy||"latest";$("syncPolicy").dataset.original=$("syncPolicy").value;
  }
+ if(!fill&&$("syncPolicy").value===$("syncPolicy").dataset.original){$("syncPolicy").value=s.conflict_policy||"latest";$("syncPolicy").dataset.original=$("syncPolicy").value;}
  $("syncDetails").textContent=syncMessage(s);$("syncNow").disabled=!s.enabled;
  const panel=$("syncConflicts");panel.replaceChildren();
- if(s.conflicts.length)panel.append(el("h3","","התנגשויות — בחר את הגרסה שתישמר"));
- for(const c of s.conflicts){
-  const group=el("div","sync-conflict");
-  group.append(el("p","muted",c.entity.startsWith("task:")?"משימה":c.entity.startsWith("category:")?"קטגוריה":"הגדרה"));
-  for(const v of c.options){
-   const details=el("div","sync-option");
-   add(details,el("p","",v.title),el("p","muted","מקור: "+v.device+" · "+v.at+(v.selected?" · מוצגת כעת":"")),btn("שמור גרסה זו",()=>{if(confirm("לשמור גרסה זו במקום הגרסאות המתנגשות?"))syncCall({op:"resolve",entity:c.entity,choice:v.id,expected:c.options.map(o=>o.id)})},"small"));
-   group.append(details);
-  }
-  panel.append(group);
- }
  renderSyncBadge(s);$("syncSummary").textContent=syncMessage(s);
 }
 let syncBusy=false;
@@ -396,18 +386,18 @@ $("syncForm").onsubmit=e=>{
  e.preventDefault();const enabled=$("syncEnabled").checked;
  const first=enabled&&!S?.sync?.workspace;
  if(first&&!confirm("האם שירות הענן סיים לסנכרן את התיקייה? אם היא ריקה, תיווצר סביבת סנכרון חדשה. יש לחבר מחשבים נוספים רק לאחר שהקבצים הגיעו אליהם."))return;
- syncCall({op:"configure",enabled,path:$("syncPath").value.trim(),interval:Number($("syncInterval").value),startup:$("syncStartup").checked,mode:"auto",allow_create:!!first},true);
+ syncCall({op:"configure",enabled,path:$("syncPath").value.trim(),interval:Number($("syncInterval").value),startup:$("syncStartup").checked,conflict_policy:$("syncPolicy").value!==$("syncPolicy").dataset.original?$("syncPolicy").value:undefined,mode:"auto",allow_create:!!first},true);
 };
 
 let updateState=null, updatePoll=null, updateInFlight=false, updateStarted=0, updateNewVersion=false;
 function updateActive(x){return x?.phase==="checking"||x?.phase==="installing"}
-function showUpdate(x,fill=false){
+function showUpdate(x,fill=false,quiet=false){
  updateState=x;
  if(fill)$("updateAuto").checked=x.automatic;
  const active=updateActive(x);
  $("updateProgress").hidden=!active;
  $("updateProgressText").textContent=x.phase==="installing"?"מתקין את העדכון…":"בודק עדכונים ב-GitHub…";
- $("updateDetails").textContent=x.message+(x.last?" · "+fmtTime(x.last):"");
+ $("updateDetails").textContent=quiet&&!active&&!updateNewVersion?"":x.message+(x.last?" · "+fmtTime(x.last):"");
  $("updateDetails").className=x.phase==="error"?"update-error":(["success","current"].includes(x.phase)?"update-success":"");
  $("updateCheck").disabled=active||updateNewVersion;
  $("updatesForm").querySelector('button[type="submit"]').disabled=active||updateNewVersion;
@@ -460,19 +450,19 @@ async function updateCall(p,fill=false){
    showUpdate({phase:"checking",message:"בודק עדכונים…",last:""});
   }
   const x=await request("/api/update",p);
-  showUpdate(x,fill);
+  showUpdate(x,fill,p.op==="status"||p.op==="configure");
   if(updateActive(x)){if(!updateStarted)updateStarted=Date.now();scheduleUpdatePoll()}
  }catch(e){showUpdate({phase:"error",message:e.message,last:""});updateStarted=0}
  finally{updateInFlight=false}
 }
 $("openUpdates").onclick=()=>{
  $("updateVersion").textContent=VERSION;
+ if(!updateActive(updateState)&&!updateNewVersion)$("updateDetails").textContent="";
  $("updatesDialog").showModal();updateCall({op:"status"},true);
 };
 $("updatesForm").onsubmit=e=>{e.preventDefault();updateCall({op:"configure",automatic:$("updateAuto").checked},true)};
 $("updateCheck").onclick=()=>updateCall({op:"check"});
 $("updateReload").onclick=()=>{
- if(Array.from(document.querySelectorAll("dialog[open]")).some(d=>d.id!=="updatesDialog")&&!confirm("טעינת הגרסה החדשה תסגור חלוניות פתוחות. להמשיך?"))return;
  location.replace(location.origin+"/");
 };
 load();

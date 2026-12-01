@@ -9,11 +9,13 @@ import sqlite3
 import uuid
 import secrets
 
-FORMAT = 1
+FORMAT = 1  # existing workspace manifest
+EVENT_FORMAT = 2  # old clients fail closed on field-merge packets
 DEFAULT_CATEGORIES = ["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע","הוצאות קבלות"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_versions(id TEXT PRIMARY KEY,entity TEXT NOT NULL,parents TEXT NOT NULL,body TEXT NOT NULL,device TEXT NOT NULL,at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS sync_versions_entity ON sync_versions(entity);
 CREATE TABLE IF NOT EXISTS sync_heads(entity TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(entity,id));
 CREATE TABLE IF NOT EXISTS sync_shadow(entity TEXT PRIMARY KEY,body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_outbox(id TEXT PRIMARY KEY,body TEXT NOT NULL,sent INTEGER NOT NULL DEFAULT 0);
@@ -47,36 +49,294 @@ def records(c):
         elif r:
             s=c.execute("SELECT * FROM sounds WHERE id=?",(r[0],)).fetchone()
             if s: out["setting:"+k]={"id":s["id"],"name":s["name"],"data":base64.b64encode(s["data"]).decode("ascii")}
+    r=c.execute("SELECT value FROM settings WHERE key='sync_conflict_policy'").fetchone()
+    if r: out["setting:sync_conflict_policy"]=r[0]
     return out
 def heads(c,e):
     return list(c.execute("SELECT v.* FROM sync_heads h JOIN sync_versions v ON v.id=h.id WHERE h.entity=? ORDER BY v.id",(e,)))
-def winner(h):
-    # Never silently resurrect a physically deleted record.
-    def rank(r):
-        b=json.loads(r["body"])
-        return (3 if b is None else 2 if isinstance(b,dict) and b.get("task",{}).get("completed_at") else 1 if isinstance(b,dict) and b.get("task",{}).get("deleted_at") else 0,r["id"])
-    return max(h,key=rank) if h else None
+def automatic_change(before, after):
+    """Legacy rollover/refresh snapshots are not new user actions."""
+    if not isinstance(before,dict) or not isinstance(after,dict) or "task" not in before or "task" not in after:
+        return False
+    x,y=before["task"],after["task"]
+    if x["completed_at"] or x["deleted_at"] or y["completed_at"] or y["deleted_at"]: return False
+    if y["planned"]<x["planned"]: return False
+    if any(x.get(k)!=y.get(k) for k in set(x)|set(y) if k not in ("planned","pos")): return False
+    if x["planned"]==y["planned"] and x["pos"]!=y["pos"]: return False
+    if before["meta"]!=after["meta"] or before["future"]!=after["future"]: return False
+    old={r["day"]:r for r in before["daily"]}; new={r["day"]:r for r in after["daily"]}
+    if not old.keys()<=new.keys(): return False
+    for day,r in new.items():
+        if day in old:
+            if (r["status"],r["event_at"])!=(old[day]["status"],old[day]["event_at"]): return False
+        elif r["status"]!="pending" or r["event_at"] is not None: return False
+    return True
+
+
+# A merge is a view of immutable revisions, not a new user edit.  Keep the
+# original causal provenance even when a third, delayed branch arrives later.
+def _synthetic(r):
+    return r["device"].startswith(("auto-resolution:", "field-merge:"))
+
+def _order(r):
+    return (dt.datetime.fromisoformat(r["at"]).astimezone(dt.timezone.utc), r["id"])
+
+def _policy(c):
+    r=c.execute("SELECT value FROM settings WHERE key='sync_conflict_policy'").fetchone()
+    return r[0] if r and r[0] in ("latest","earliest") else "latest"
+
+def _flatten(entity, body):
+    if body is None: return {}
+    if entity.startswith("task:"):
+        t=body["task"]
+        special={"planned","completed_at","deleted_at","reminder_at","reminder_token","category_id","pos"}
+        fields={("field",k):v for k,v in t.items() if k not in special}
+        fields[("location",)]=[t["category_id"],t["pos"]]
+        fields[("reminder",)]=[t.get("reminder_at"),t.get("reminder_token")]
+        fields[("planned",)]=t["planned"]
+        fields[("terminal",)]=[t["completed_at"],t["deleted_at"],body.get("meta"),body.get("future")]
+        for r in body["daily"]:
+            day=r["day"]
+            fields[("day",day)]=[r["status"],r["event_at"]]
+            for k,v in r.items():
+                if k not in ("day","task_id","status","event_at"): fields[("journal",day,k)]=v
+        return fields
+    if entity.startswith("category:"): return {("field",k):v for k,v in body.items()}
+    return {("value",):body}
+
+_MISSING=object()
+
+def _flow_key(k):
+    return k[0] in ("planned","terminal","day")
+
+def _inflate(entity, fields):
+    fields={k:v for k,v in fields.items() if v is not _MISSING}
+    if entity.startswith("category:"): return {k[1]:v for k,v in fields.items()}
+    if not entity.startswith("task:"): return fields.get(("value",))
+    t={k[1]:v for k,v in fields.items() if k[0]=="field"}
+    t["category_id"],t["pos"]=fields[("location",)]
+    t["reminder_at"],t["reminder_token"]=fields[("reminder",)]
+    t["planned"]=fields[("planned",)]
+    t["completed_at"],t["deleted_at"],meta,future=fields[("terminal",)]
+    daily=[]
+    for key,value in fields.items():
+        if key[0]!="day": continue
+        day=key[1]
+        r={k[2]:v for k,v in fields.items() if k[0]=="journal" and k[1]==day}
+        r.update(day=day,task_id=t["id"],status=value[0],event_at=value[1])
+        daily.append(r)
+    # Completion is one linked operation: preserve exactly one completion
+    # record, and keep later journal entries only in the restoration stash.
+    if t["completed_at"]:
+        end=t["completed_at"][:10]
+        saved={r["day"]:r for r in json.loads(future["payload"])} if future else {}
+        for r in daily:
+            if r["day"]>end: saved[r["day"]]=r
+        daily=[r for r in daily if r["day"]<=end]
+        if saved: future={"task_id":t["id"],"payload":json.dumps([saved[d] for d in sorted(saved)],ensure_ascii=False)}
+        # A losing concurrent completion must not leave a second completed row.
+        for r in daily:
+            if r["status"]=="completed" and r["day"]!=end:
+                r["status"]="pending"; r["event_at"]=None
+        row=next((r for r in daily if r["day"]==end),None)
+        if row is None: raise ValueError("רישום ההשלמה לא התקבל בשלמותו")
+        row["status"]="completed"; row["event_at"]=t["completed_at"]
+    else:
+        # A losing terminal action must not survive as an archive row.
+        for r in daily:
+            if r["status"]=="completed":
+                r["status"]="pending";r["event_at"]=None
+        meta=future=None
+    return {"task":t,"daily":sorted(daily,key=lambda r:r["day"]),"meta":meta,"future":future}
+
+def merge_body(c,entity,h,policy):
+    """Merge concurrent field edits using a causal DAG, not arrival order.
+
+    A causal successor always supersedes its own previous value. Only
+    independent branches compete by the chosen timestamp rule. Rollover is
+    lower priority than real edits; a hard deletion competes with any actual
+    edit of that entity, never with an automatic snapshot. Synthetic merges
+    are transparent, so they cannot acquire an artificial timestamp.
+    """
+    if len(h)==1 and not _synthetic(h[0]): return json.loads(h[0]["body"])
+    by_id={r["id"]:r for r in c.execute("SELECT * FROM sync_versions WHERE entity=?",(entity,))}
+    # Iterative topological traversal, limited to ancestors of current heads.
+    order=[]; seen=set(); pending=[(r["id"],False) for r in reversed(h)]
+    while pending:
+        i,done=pending.pop()
+        if i in seen: continue
+        if done:
+            seen.add(i);order.append(i);continue
+        pending.append((i,True))
+        pending.extend((p,False) for p in reversed(json.loads(by_id[i]["parents"])) if p not in seen)
+    ancestors={};bits={};flat={};body={};events=[]
+    for n,i in enumerate(order):
+        r=by_id[i]; parents=json.loads(r["parents"])
+        bits[i]=1<<n; mask=0
+        for p in parents: mask|=ancestors[p]|bits[p]
+        ancestors[i]=mask
+        b=json.loads(r["body"]);body[i]=b; f=_flatten(entity,b);flat[i]=f
+        if _synthetic(r): continue
+        # Explicit historical manual resolution is an actual decision and
+        # supersedes all of its parents, even if it matches one of them.
+        before=body[parents[0]] if len(parents)==1 else None
+        previous=flat[parents[0]] if len(parents)==1 else {}
+        keys=set(f)|set(previous)
+        if len(parents)>1:
+            for p in parents: keys.update(flat[p])
+        changes={k:f.get(k,_MISSING) for k in keys if len(parents)>1 or f.get(k,_MISSING)!=previous.get(k,_MISSING)}
+        auto=bool(len(parents)==1 and (r["device"].endswith(":automatic") or
+                  (not r["device"].endswith(":user") and automatic_change(before,b))))
+        # A hard purge is not an edit of every field: retain previous values
+        # for a concurrent edit that wins the existence conflict.
+        if b is None: changes={}
+        existence=(b is not None) if not auto and (changes or b is None or not parents or before is None) else None
+        if changes or existence is not None: events.append((i,changes,auto,existence))
+    def precedes(a,b): return bool(bits[a]&ancestors[b])
+    def concurrent(a,b): return a!=b and not precedes(a,b) and not precedes(b,a)
+    def front(values):
+        result=[]
+        for i,v,auto in values:
+            result=[x for x in result if not precedes(x[0],i)]
+            # All events are topologically ordered.
+            result.append((i,v,auto))
+        return result
+    def pick(values,force_latest=False,key=None):
+        all_values=values
+        values=front(values)
+        if key in (("planned",),("location",)) and len(values)>1:
+            def origin(item):
+                i,_,auto=item
+                if not auto: return i
+                before=front([x for x in all_values if not x[2] and precedes(x[0],i)])
+                fn=max if policy=="latest" else min
+                return fn(before,key=lambda x:_order(by_id[x[0]]))[0] if before else None
+            candidates=[(v,origin(v)) for v in values]
+            candidates=[(v,o) for v,o in candidates if not any(
+                other is not None and (o is None or precedes(o,other))
+                for _,other in candidates)]
+            if candidates and any(o is not None for _,o in candidates):
+                fn=max if policy=="latest" else min
+                chosen=fn((o for _,o in candidates if o is not None),key=lambda o:_order(by_id[o]))
+                same=[v for v,o in candidates if o==chosen]
+                return max(same,key=lambda x:(x[1] if key==("planned",) and isinstance(x[1],str) else "",_order(by_id[x[0]])))
+        human=[x for x in values if not x[2]]
+        if human: values=human
+        # Automatic changes always prefer the newest, not the first
+        # background snapshot. For policy itself, always prefer latest.
+        fn=max if force_latest or not human or policy=="latest" else min
+        return fn(values,key=lambda x:_order(by_id[x[0]]))
+    existence=[(i,ex,auto) for i,_,auto,ex in events if ex is not None]
+    if not existence or not pick(existence)[1]: return None
+    existence_front=front(existence)
+    actual_tips={i for i,alive,_ in existence_front if alive}
+    # Treat scheduling/terminal transitions and their journal effects as
+    # linked changes when they really conflict. Ordinary edits of different
+    # journal days are independent. Fields such as title/deadline/priority
+    # are never discarded by a losing workflow action.
+    flow=[(i,{k:v for k,v in ch.items() if _flow_key(k)},auto)
+          for i,ch,auto,_ in events if any(_flow_key(k) for k in ch)]
+    human_flow=[(i,ch) for i,ch,a in flow if not a]
+    structural=lambda ch: ("planned",) in ch or ("terminal",) in ch
+    def flow_conflict(a,b):
+        if not (structural(a) or structural(b)): return False
+        if any(a[k]!=b[k] for k in a.keys()&b.keys()): return True
+        for structural_patch,other in ((a,b),(b,a)):
+            term=structural_patch.get(("terminal",))
+            if term is not None and term is not _MISSING and (term[0] or term[1]):
+                cutoff=(term[0] or term[1])[:10]
+                if any(k[0]=="day" and k[1]>=cutoff for k in other): return True
+            # Explicit schedule and another treatment in the skipped interval
+            # are incompatible; an earlier journal date remains independent.
+            day=structural_patch.get(("planned",))
+            if isinstance(day,str) and any(k[0]=="day" and k[1]<day and k in structural_patch for k in other):
+                return True
+        return False
+    # Consider only events still represented in at least one causal field
+    # frontier; a subsequent explicit edit of all their effects supersedes them.
+    flow_keys={}
+    for i,ch in human_flow:
+        for k,v in ch.items(): flow_keys.setdefault(k,[]).append((i,v,False))
+    active_flow={i for vals in flow_keys.values() for i,_,_ in front(vals)}
+    contenders=[(i,ch) for i,ch in human_flow if i in active_flow]
+    contenders.sort(key=lambda x:_order(by_id[x[0]]),reverse=policy=="latest")
+    accepted=[]; rejected=set()
+    # A regular removal (not just a permanent purge) conflicts with a
+    # concurrent human edit of the same task, even of an unrelated field.
+    # Compare actual causal tips, not an automatic refresh or export time.
+    for i,ch in contenders:
+        term=ch.get(("terminal",))
+        if i not in actual_tips or not isinstance(term,list) or not term[1]: continue
+        rivals=[j for j in actual_tips if concurrent(i,j)]
+        if rivals:
+            fn=max if policy=="latest" else min
+            chosen=fn([i]+rivals,key=lambda j:_order(by_id[j]))
+            if chosen!=i: rejected.add(i)
+    for i,ch in contenders:
+        if i in rejected: continue
+        if any(concurrent(i,j) and flow_conflict(ch,other) for j,other in accepted):
+            rejected.add(i)
+        else: accepted.append((i,ch))
+    registers={}
+    for i,ch,auto,_ in events:
+        for k,v in ch.items():
+            if i in rejected and _flow_key(k): continue
+            if auto and _flow_key(k) and any(precedes(j,i) and structural(chj)
+                    and not any(precedes(j,a) and precedes(a,i) and structural(cha) for a,cha in accepted)
+                    for j,chj in contenders if j in rejected):
+                continue
+            # A row's metadata must remain recoverable if the competing
+            # removal of that row loses; existence is tracked separately.
+            if k[0]=="journal" and v is _MISSING: continue
+            registers.setdefault(k,[]).append((i,v,auto))
+    fields={k:pick(vals,force_latest=entity=="setting:sync_conflict_policy",key=k)[1] for k,vals in registers.items()}
+    # A winning explicit postponement/reset or terminal transition suppresses
+    # pending rows introduced by a concurrent background rollover.
+    if entity.startswith("task:"):
+        human_struct=[(i,ch) for i,ch in accepted if structural(ch)]
+        for k,vals in registers.items():
+            if k[0]!="day" or fields[k] is _MISSING or fields[k][0]!="pending": continue
+            i,_,auto=pick(vals)
+            if not auto: continue
+            for j,ch in human_struct:
+                if not concurrent(i,j): continue
+                dest=ch.get(("planned",))
+                if isinstance(dest,str) and k[1]<dest and k not in flat[j]:
+                    fields[k]=_MISSING;break
+    return _inflate(entity,fields)
+
+def winner(c,h):
+    # Only used to display/select a snapshot when old unresolved data is
+    # encountered before the next reconciliation.
+    return max(h,key=_order) if h else None
+
 def conflicts(c):
-    out=[]
-    for r in c.execute("SELECT entity FROM sync_heads GROUP BY entity HAVING COUNT(*)>1").fetchall():
-        h=heads(c,r[0])
-        if len({v["body"] for v in h})<=1: continue
-        opts=[]
-        for v in h:
-            b=json.loads(v["body"]); e=v["entity"]
-            if b is None: title="מחיקה לצמיתות"
-            elif e.startswith("task:"):
-                t=b["task"]
-                title=t["title"]+" | "+t["planned"]+" | "+("הושלמה "+t["completed_at"] if t["completed_at"] else "הוסרה" if t["deleted_at"] else "פעילה")
-                title+=" | "+t["priority"]+" | "+t["notes"]
-                title+=" | יומן: "+", ".join(d["day"]+" "+d["status"] for d in b["daily"])
-                title+=" | סיום: "+str(t["deadline"] or "—")+" | תזכורת: "+str(t.get("reminder_at") or "—")
-                title+=" | סדר: "+str(t["pos"])+" | קטגוריה: "+str(t["category_id"])
-            elif e.startswith("category:"): title=b["name"]+" | סדר: "+str(b["pos"])+(" | הוסרה" if b["deleted"] else "")
-            else: title=b.get("name","") if isinstance(b,dict) else str(b)
-            opts.append(dict(id=v["id"],title=title,device=v["device"][:8],at=v["at"],selected=v["id"]==winner(h)["id"]))
-        out.append(dict(entity=r[0],options=opts))
-    return out
+    return []
+
+def unresolved(c):
+    return c.execute("SELECT 1 FROM sync_heads GROUP BY entity HAVING COUNT(*)>1 LIMIT 1").fetchone() is not None
+
+def reconcile(c):
+    entities=[r[0] for r in c.execute("SELECT entity FROM sync_heads GROUP BY entity HAVING COUNT(*)>1 ORDER BY entity")]
+    # The shared policy must be resolved before other entities. Its own
+    # concurrent edits always use latest, avoiding self-referential rules.
+    pe="setting:sync_conflict_policy"
+    ph=heads(c,pe)
+    policy=merge_body(c,pe,ph,"latest") if ph else _policy(c)
+    if policy not in ("latest","earliest"): policy="latest"
+    merged=[]
+    for entity in entities:
+        h=heads(c,entity)
+        b=merge_body(c,entity,h,"latest" if entity==pe else policy)
+        parents=sorted(r["id"] for r in h)
+        identity=dump(["field-merge-v1",entity,parents,policy if entity!=pe else "latest",b])
+        v=dict(id=hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32],entity=entity,
+               parents=parents,body=b,device="field-merge:v1",at=max(h,key=_order)["at"])
+        assert add_version(c,v)
+        merged.append(v)
+    queue(c,merged)
+    return len(merged)
+
 def add_version(c,v):
     existing=c.execute("SELECT * FROM sync_versions WHERE id=?",(v["id"],)).fetchone()
     if existing:
@@ -90,19 +350,19 @@ def add_version(c,v):
     c.executemany("DELETE FROM sync_heads WHERE entity=? AND id=?",[(v["entity"],p) for p in v["parents"]])
     c.execute("INSERT INTO sync_heads VALUES (?,?)",(v["entity"],v["id"]))
     return True
-def new_version(c,e,b,parents):
-    v=dict(id=uuid.uuid4().hex,entity=e,body=b,parents=sorted(parents),device=get(c,"device"),at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+def new_version(c,e,b,parents,automatic=None):
+    v=dict(id=uuid.uuid4().hex,entity=e,body=b,parents=sorted(parents),device=get(c,"device")+(":automatic" if automatic is True else ":user" if automatic is False else ""),at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="microseconds"))
     assert add_version(c,v)
     return v
 def queue(c,vs):
     if not vs: return
     i=uuid.uuid4().hex
-    packet=dict(format=FORMAT,workspace=get(c,"workspace"),id=i,versions=vs)
+    packet=dict(format=EVENT_FORMAT,workspace=get(c,"workspace"),id=i,versions=vs)
     c.execute("INSERT INTO sync_outbox(id,body) VALUES (?,?)",(i,dump(packet)))
 def set_shadow(c,rec):
     c.execute("DELETE FROM sync_shadow")
     c.executemany("INSERT INTO sync_shadow VALUES (?,?)",[(k,dump(v)) for k,v in rec.items()])
-def capture(c):
+def capture(c,automatic=None):
     cur=records(c); old={r[0]:r[1] for r in c.execute("SELECT * FROM sync_shadow")}
     versions=[]
     for e in sorted(set(cur)|set(old)):
@@ -110,8 +370,14 @@ def capture(c):
         if dump(b)==old.get(e,"null"): continue
         h=heads(c,e)
         # When a conflict is open, editing the visible version does not discard alternatives.
-        parents=[r["id"] for r in h if r["body"]==winner(h)["body"]] if h else []
-        versions.append(new_version(c,e,b,parents))
+        parents=[r["id"] for r in h if r["body"]==old.get(e,"null")] if h else []
+        if h and not parents: parents=[winner(c,h)["id"]]
+        # Do not classify creation/deletion or non-rollover changes as automatic.
+        auto=automatic
+        if auto is True and not automatic_change(json.loads(old.get(e,"null")),b): auto=False
+        if auto is True and len(parents)>1:
+            parents=[winner(c,[r for r in h if r["id"] in parents])["id"]]
+        versions.append(new_version(c,e,b,parents,auto))
     queue(c,versions)
     if versions: set_shadow(c,cur)
     return len(versions)
@@ -125,7 +391,7 @@ def materialize(c):
     """Apply complete selected task bundles atomically; no mixed completion history."""
     selected={}
     for (e,) in c.execute("SELECT DISTINCT entity FROM sync_heads").fetchall():
-        selected[e]=json.loads(winner(heads(c,e))["body"])
+        selected[e]=json.loads(winner(c,heads(c,e))["body"])
     # Only replace changed records, preserving local-only settings and reminder delivery.
     cur=records(c)
     cats={int(e.split(":")[1]):v for e,v in selected.items() if e.startswith("category:")}
@@ -169,6 +435,9 @@ def materialize(c):
             if v is None: v="24"
             if not 0<=int(v)<=8760: raise ValueError("ערך התרעה לא תקין")
             c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,str(v)))
+        elif k=="sync_conflict_policy":
+            if v not in ("latest","earliest"): raise ValueError("העדפת סנכרון לא תקינה")
+            c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,v))
         elif k in ("sound_high","sound_normal","sound_low"):
             if v is None: c.execute("DELETE FROM settings WHERE key=?",(k,))
             else:
@@ -216,6 +485,8 @@ def configure(c,p,data_dir):
     if path==data_dir or path in data_dir.parents or data_dir in path.parents: raise ValueError("יש לבחור תיקיית סנכרון נפרדת מתיקיית מסד הנתונים")
     interval=p.get("interval")
     if interval not in (5,15,30,60,120,360,0): raise ValueError("תדירות לא תקינה")
+    policy=p.get("conflict_policy")
+    if policy is not None and policy not in ("latest","earliest"): raise ValueError("העדפת סנכרון לא תקינה")
     mode=p.get("mode","auto")
     if mode=="auto":
         if manifests(path): mode="join"
@@ -231,6 +502,8 @@ def configure(c,p,data_dir):
         workspace=uuid.uuid4().hex
         put(c,"workspace",workspace)
         put(c,"manifest_pending",True)
+        if policy is not None and policy!="latest":
+            c.execute("INSERT OR REPLACE INTO settings VALUES ('sync_conflict_policy',?)",(policy,))
         capture(c)
     elif mode=="join":
         d=manifest(path); workspace=d["workspace"]
@@ -244,6 +517,11 @@ def configure(c,p,data_dir):
         # Ignore default near-hours until seed has arrived. Block editing until successful first join.
         put(c,"joining",True)
     else: raise ValueError("מצב סנכרון לא תקין")
+    # Joining inherits the existing workspace policy. Only a device already
+    # in the workspace can explicitly change it.
+    if get(c,"workspace") and not get(c,"joining") and policy is not None and policy!=_policy(c):
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('sync_conflict_policy',?)",(policy,))
+        capture(c,False)
     put(c,"path",str(path)); put(c,"interval",interval); put(c,"startup",bool(p.get("startup",True))); put(c,"enabled",True)
 def export_plan(c):
     rows=[dict(r) for r in c.execute("SELECT * FROM sync_outbox WHERE sent=0 ORDER BY rowid")]
@@ -275,7 +553,7 @@ def read_packets(p,marker,known):
         i=f.stem.removeprefix("tm-event-")
         if i in known: continue
         raw=f.read_bytes(); packet=json.loads(raw)
-        if packet["workspace"]!=marker["workspace"] or packet["format"]!=FORMAT or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
+        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
         packets.append((i,hashlib.sha256(raw).hexdigest(),packet["versions"]))
     if marker["seed"] not in known and not any(i==marker["seed"] for i,_,_ in packets):
         raise ValueError("נתוני הפתיחה טרם הגיעו לתיקייה; יש להמתין לסנכרון הקבצים")
@@ -287,11 +565,12 @@ def ingest_packets(c,packets):
         if len(rest)==len(todo): raise ValueError("ממתין לקבצי סנכרון קודמים שטרם הגיעו")
         todo=rest
     c.executemany("INSERT INTO sync_files VALUES (?,?)",[(i,d) for i,d,_ in packets])
-    changed=materialize(c) if packets or get(c,"joining") else False
+    reconciled=reconcile(c)
+    changed=materialize(c) if packets or reconciled or get(c,"joining") else False
     put(c,"joining",False)
     return changed
 def status(c):
-    return dict(enabled=get(c,"enabled",False),workspace=bool(get(c,"workspace")),joining=get(c,"joining",False),path=get(c,"path",""),interval=get(c,"interval",60),startup=get(c,"startup",True),last=get(c,"last"),error=get(c,"error",""),revision=get(c,"revision",0),conflicts=conflicts(c),pending=c.execute("SELECT COUNT(*) FROM sync_outbox WHERE sent=0").fetchone()[0])
+    return dict(conflict_policy=_policy(c),enabled=get(c,"enabled",False),workspace=bool(get(c,"workspace")),joining=get(c,"joining",False),path=get(c,"path",""),interval=get(c,"interval",60),startup=get(c,"startup",True),last=get(c,"last"),error=get(c,"error",""),revision=get(c,"revision",0),conflicts=conflicts(c),pending=c.execute("SELECT COUNT(*) FROM sync_outbox WHERE sent=0").fetchone()[0])
 def resolve(c,e,choice,expected):
     h=heads(c,e)
     if sorted(expected)!=sorted(r["id"] for r in h): raise ValueError("ההתנגשות השתנתה; יש לרענן")
@@ -301,5 +580,5 @@ def resolve(c,e,choice,expected):
     capture(c)
     h=heads(c,e)
     if sorted(expected)!=sorted(r["id"] for r in h): raise ValueError("המשימה השתנתה מקומית; סנכרן שוב לפני הכרעה")
-    queue(c,[new_version(c,e,json.loads(v["body"]),[r["id"] for r in h])])
+    queue(c,[new_version(c,e,json.loads(v["body"]),[r["id"] for r in h],False)])
     materialize(c)

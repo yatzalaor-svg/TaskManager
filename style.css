@@ -206,3 +206,11 @@ main{max-width:1440px;padding:12px 14px}
 #duplicateChoices{display:grid;gap:7px}
 #duplicateChoices .duplicate-option{display:flex;flex-direction:column;gap:3px;text-align:right;white-space:normal;padding:8px 10px}
 #duplicateChoices .duplicate-option .muted{font-size:12px}
+
+/* Compact update dialog, including small screens. */
+#updatesDialog{box-sizing:border-box;width:min(520px,calc(100vw - 24px));max-width:calc(100vw - 24px);overflow-x:hidden}
+#updatesForm{min-width:0}
+.updates-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.updates-heading h2{margin:0}
+#updatesDialog .dialog-actions{flex-wrap:wrap;gap:7px}
+#updatesDialog button{max-width:100%;white-space:normal}

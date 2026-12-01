@@ -19,7 +19,7 @@ def test():
             with contextlib.closing(api.connect()) as c: return eng.status(c)
         def act(a,**kw):
             with contextlib.closing(api.connect()) as c,c:
-                api.rollover(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c)
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
         def add(title):
             act("task_add",title=title,category_id=1,planned=api.today(),priority="normal",notes="",deadline=None,reminder_at=None)
             return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
@@ -31,27 +31,23 @@ def test():
             return x
         def sync():
             x=api.sync_request({"op":"now"});assert not x["error"],x;return x
-        def resolve(c,title):
-            choice=next(v["id"] for v in c["options"] if v["title"].startswith(title))
-            x=api.sync_request(dict(op="resolve",entity=c["entity"],choice=choice,expected=[v["id"] for v in c["options"]]))
-            assert not x["error"] and not x["conflicts"],x
         use("a"); orig=add("existing");cfg("create")
         use("b");cfg("join");assert q("SELECT id FROM tasks")==[{"id":orig}]
         b=add("B");select("a");a=add("A");assert a!=b;sync()
         select("b");sync();select("a");sync()
         assert {r["title"] for r in q("SELECT title FROM tasks")}=={"existing","A","B"}
         edit(orig,"A edit");select("b");edit(orig,"B edit");sync();select("a");x=sync()
-        assert len(x["conflicts"])==1;resolve(x["conflicts"][0],"A edit")
-        select("b");assert not sync()["conflicts"];assert q("SELECT title FROM tasks WHERE id=?",(orig,))[0]["title"]=="A edit"
+        assert not x["conflicts"];assert q("SELECT title FROM tasks WHERE id=?",(orig,))[0]["title"]=="B edit"
+        select("b");assert not sync()["conflicts"];assert q("SELECT title FROM tasks WHERE id=?",(orig,))[0]["title"]=="B edit"
         share.rename(base/"offline");b2=add("offline B");x=api.sync_request({"op":"now"});assert x["error"] and x["pending"]
         use("b");assert st()["pending"];(base/"offline").rename(share);sync();select("a");sync()
         assert q("SELECT title FROM tasks WHERE id=?",(b2,))[0]["title"]=="offline B"
         act("complete",id=orig);sync();select("b");sync();assert q("SELECT completed_at FROM tasks WHERE id=?",(orig,))[0]["completed_at"]
         select("a");act("undo");sync();select("b");sync();assert q("SELECT completed_at FROM tasks WHERE id=?",(orig,))[0]["completed_at"] is None
         act("purge_task",id=orig);select("a");edit(orig,"other edit");sync();select("b");x=sync()
-        assert not q("SELECT * FROM tasks WHERE id=?",(orig,)) and len(x["conflicts"])==1
-        select("a");x=sync();assert not q("SELECT * FROM tasks WHERE id=?",(orig,))
-        resolve(x["conflicts"][0],"מחיקה לצמיתות");select("b");assert not sync()["conflicts"]
+        assert q("SELECT title FROM tasks WHERE id=?",(orig,))==[{"title":"other edit"}] and not x["conflicts"]
+        select("a");x=sync();assert q("SELECT title FROM tasks WHERE id=?",(orig,))==[{"title":"other edit"}]
+        select("b");assert not sync()["conflicts"]
         api.sync_request({"op":"configure","enabled":False});edit(b2,"changed while disabled");assert st()["pending"]
         cfg("join");select("a");sync();assert q("SELECT title FROM tasks WHERE id=?",(b2,))[0]["title"]=="changed while disabled"
         # Simulate separate local cloud folders, with a delayed dependency file.
@@ -67,7 +63,7 @@ def test():
         sync();assert q("SELECT title FROM tasks WHERE id=?",(new,))[0]["title"]=="delayed second"
         for n in ("a","b","c"):
             select(n);assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}];assert not q("PRAGMA foreign_key_check")
-    print("PASS: bootstrap, concurrent inserts, conflicts, resolution, offline persistence, completion/undo, purge, disable/re-enable, delayed files, integrity.")
+    print("PASS: bootstrap, concurrent inserts, automatic resolution, offline persistence, completion/undo, purge, disable/re-enable, delayed files, integrity.")
 
 def test_scheduled_treatment():
     """ALT + treatment: no intermediate journal rows, safe undo and sync."""
@@ -87,7 +83,7 @@ def test_scheduled_treatment():
                 return [dict(r) for r in c.execute(sql,args)]
         def act(a,**kw):
             with contextlib.closing(api.connect()) as c,c:
-                api.rollover(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c)
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
         def advance(n):
             clock[0]=d0+dt.timedelta(days=n)
             with contextlib.closing(api.connect()) as c,c:
@@ -171,7 +167,7 @@ def test_duplicate_task():
             with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
         def act(a,**kw):
             with contextlib.closing(api.connect()) as c,c:
-                api.rollover(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c)
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
         def config(create):
             x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
             assert not x["error"],x
@@ -243,8 +239,222 @@ def test_install_order():
         api.DATA,api.DB=original
     print("PASS: second installation before first export, safe empty folder, later join and import.")
 
+def test_automatic_midnight_resolution():
+    """A later automatic rollover must not overwrite an earlier human treatment."""
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp); share=base/"shared"; share.mkdir()
+        clock=[dt.date(2030,1,10)]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def sync():
+            x=api.sync_request({"op":"now"})
+            assert not x["error"] and not x["conflicts"],x
+        def configure(create):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def act(a,legacy=False,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c)
+                api.dispatch(c,dict(action=a,**kw))
+                if legacy: eng.capture(c)
+                else: api.sync_capture(c,False)
+        def rollover(legacy=False):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c)
+                if legacy: eng.capture(c)
+                else: api.sync_capture(c)
+        def query(sql,args=()):
+            with contextlib.closing(api.connect()) as c: return [tuple(r) for r in c.execute(sql,args)]
+        def journal(i):
+            return query("SELECT day,status FROM daily WHERE task_id=? ORDER BY day",(i,))
+        try:
+            use("a");act("task_add",category_id=1,title="midnight",notes="",priority="normal",planned=api.today())
+            i=query("SELECT id FROM tasks")[0][0];configure(True)
+            use("b");configure(False)
+            use("c");configure(False)
+            # A legacy user treatment and two later legacy rollovers reproduce
+            # the actual screenshot; source IDs and arrival order do not matter.
+            use("a");act("treated",legacy=True,id=i)
+            clock[0]+=dt.timedelta(days=1)
+            rollover(legacy=True)
+            use("b");rollover(legacy=True)
+            use("c");rollover()
+            sync()
+            use("b");sync()
+            use("a");sync()
+            for n in ("b","c","a"):
+                use(n);sync()
+                assert journal(i)==[("2030-01-10","treated"),("2030-01-11","pending")],(n,journal(i))
+                assert query("SELECT COUNT(*) FROM sync_heads WHERE entity=?",("task:"+str(i),))==[(1,)]
+            # Explicit cancellation of today's treatment is a real action and
+            # must not be confused with a new pending rollover.
+            use("a");act("treated",id=i);sync()
+            use("b");sync();act("untreated",id=i)
+            use("a");api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,31));act("treated",id=i) # later human action wins
+            use("b");sync()
+            use("a");sync()
+            use("c");sync()
+            for n in ("a","b","c"):
+                use(n);sync()
+                assert journal(i)[-1]==("2030-01-11","treated")
+                assert query("PRAGMA integrity_check")==[("ok",)]
+                assert not query("PRAGMA foreign_key_check")
+            # Existing unresolved legacy records must be reconciled even with
+            # no new packets, without the old manual UI.
+            use("a")
+            with contextlib.closing(api.connect()) as c,c:
+                entity="task:"+str(i)
+                parent=eng.heads(c,entity)[0]["id"]
+                import json
+                body=json.loads(eng.heads(c,entity)[0]["body"])
+                import copy
+                first=copy.deepcopy(body); first["task"]["notes"]="older"
+                last=copy.deepcopy(body); last["task"]["notes"]="newer"
+                eng.new_version(c,entity,first,[parent],False)
+                eng.new_version(c,entity,last,[parent],False)
+                assert eng.unresolved(c)
+                assert eng.ingest_packets(c,[])
+                assert not eng.unresolved(c)
+                assert c.execute("SELECT notes FROM tasks WHERE id=?",(i,)).fetchone()[0]=="newer"
+        finally:
+            api.DATA,api.DB,api.today,api.now=original
+    print("PASS: legacy midnight rollover, three devices, latest action, existing conflict repair and integrity.")
+
+
+def test_field_level_merge():
+    """Non-conflicting changes merge, both policies apply only to concurrent
+    conflicts; deletion is not privileged. Test the same workspace in 3 DBs."""
+    import datetime as dt
+    import time
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp);share=base/"shared";share.mkdir()
+        api.today=lambda:"2030-01-10"
+        api.now=lambda:dt.datetime(2030,1,10,12,30)
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+            time.sleep(.002)
+        def config(create=False,policy=None):
+            args=dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create)
+            if policy is not None: args["conflict_policy"]=policy
+            x=api.sync_request(args);assert not x["error"],x
+            return x
+        def sync():
+            x=api.sync_request({"op":"now"});assert not x["error"] and not x["conflicts"],x
+            return x
+        def task(i):
+            rows=q("SELECT * FROM tasks WHERE id=?",(i,))
+            return rows[0] if rows else None
+        def edit(i,**kw):
+            t=task(i)
+            args={k:t[k] for k in ("category_id","title","notes","priority","planned","deadline","reminder_at")}
+            args.update(kw)
+            act("task_edit",id=i,**args)
+        def add(title):
+            act("task_add",category_id=1,title=title,notes="",priority="normal",planned=api.today())
+            return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
+        def converge():
+            for n in ("a","b","c","a","c","b","a"):
+                use(n);sync()
+        def check(i,**kw):
+            for n in ("a","b","c"):
+                use(n)
+                t=task(i)
+                if kw:
+                    assert t is not None,(n,i,kw)
+                    assert all(t[k]==v for k,v in kw.items()),(n,{k:t[k] for k in kw},kw)
+                else: assert t is None,(n,t)
+                assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
+                assert not q("PRAGMA foreign_key_check")
+        try:
+            use("a")
+            i=add("original")
+            j=add("latest-delete");k=add("latest-edit")
+            l=add("first-delete");m=add("first-edit")
+            n=add("soft-first-delete");o=add("soft-first-edit")
+            p=add("soft-latest-edit");r=add("soft-latest-delete")
+            config(True);use("b");config();use("c");config()
+            # Three concurrent edits; receive one pair before the third.
+            use("a");edit(i,deadline="2030-01-20T17:00")
+            use("b");edit(i,priority="high")
+            use("c");edit(i,notes="third branch")
+            use("a");sync();use("b");sync();use("a");sync()
+            use("c");sync();converge()
+            check(i,deadline="2030-01-20T17:00",priority="high",notes="third branch")
+            for name in ("a","b","c"):
+                use(name)
+                d=q("SELECT deadline,priority FROM daily WHERE task_id=? AND day=?",(i,api.today()))
+                assert d==[{"deadline":"2030-01-20T17:00","priority":"high"}],d
+            # Conflicting title + independent note/priority on the same
+            # revision. Keep both non-conflicting values, last title wins.
+            use("a");edit(i,title="A title",notes="A note")
+            use("b");edit(i,title="B title",priority="low")
+            converge();check(i,title="B title",notes="A note",priority="low")
+            use("a");edit(j,title="earlier edit");act("purge_task",id=k)
+            use("b");act("purge_task",id=j);edit(k,title="later edit")
+            use("a");act("task_delete",id=p);edit(r,title="earlier soft edit")
+            use("b");edit(p,title="later soft edit");act("task_delete",id=r)
+            converge();check(j);check(k,title="later edit")
+            check(p,title="later soft edit",deleted_at=None)
+            use("a");assert task(r)["deleted_at"] is not None
+            # Shared first-action policy changes only by explicit setting.
+            assert config(policy="earliest")["conflict_policy"]=="earliest"
+            converge()
+            for name in ("a","b","c"):
+                use(name);assert sync()["conflict_policy"]=="earliest"
+            # Earliest conflict wins, independent fields still merge.
+            use("a");edit(i,title="first title",priority="high")
+            use("b");edit(i,title="second title",deadline="2030-01-23T18:30")
+            converge();check(i,title="first title",priority="high",deadline="2030-01-23T18:30")
+            # A later *causal* edit after observing both is not a conflict.
+            use("c");edit(i,title="observed both")
+            converge();check(i,title="observed both")
+            use("a");act("purge_task",id=l);edit(m,title="first edit")
+            act("task_delete",id=n);edit(o,title="first soft edit")
+            use("b");edit(l,title="second edit");act("purge_task",id=m)
+            edit(n,title="second soft edit");act("task_delete",id=o)
+            converge();check(l);check(m,title="first edit")
+            check(o,title="first soft edit",deleted_at=None)
+            for name in ("a","b","c"):
+                use(name);assert task(n)["deleted_at"] is not None
+            # Change back and verify the setting itself is not undone
+            # when the user undoes a task action.
+            use("a");edit(i,notes="undo target");config(policy="latest")
+            act("undo");assert sync()["conflict_policy"]=="latest"
+            converge();check(i,notes="A note")
+            for name in ("a","b","c"):
+                use(name);assert sync()["conflict_policy"]=="latest"
+            # Latest actual treatment vs an earlier completion on a
+            # concurrent branch: do not retain a contradictory archive row.
+            use("a");act("complete",id=i)
+            use("b");act("treated",id=i)
+            converge();check(i,completed_at=None)
+            for name in ("a","b","c"):
+                use(name);assert q("SELECT status FROM daily WHERE task_id=?",(i,))==[{"status":"treated"}]
+            # Latest completion should prevail over earlier treatment.
+            use("a");act("treated",id=i)
+            use("b");act("complete",id=i)
+            converge()
+            for name in ("a","b","c"):
+                use(name);assert task(i)["completed_at"]
+                assert q("SELECT status FROM daily WHERE task_id=?",(i,))==[{"status":"completed"}]
+        finally:
+            api.DATA,api.DB,api.today,api.now=original
+    print("PASS: per-field 3-device merge, causal edits, both conflict policies, hard/soft removal ordering, shared policy, undo and coherent journal.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
     test_duplicate_task()
     test_install_order()
+    test_automatic_midnight_resolution()
+    test_field_level_merge()

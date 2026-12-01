@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.7.1"
+VERSION = "5.7.3"
 import sync_engine as sync
 import updates
 import subprocess
@@ -160,8 +160,8 @@ def rollover(c):
         last=nxt
     c.execute("UPDATE settings SET value=? WHERE key='last_day'",(current,))
     refresh(c,current)
-def sync_capture(c):
-    if sync.get(c,"workspace") and not sync.get(c,"joining"): sync.capture(c)
+def sync_capture(c,automatic=True):
+    if sync.get(c,"workspace") and not sync.get(c,"joining"): sync.capture(c,automatic)
 def rows(c,sql,args=()): return [dict(r) for r in c.execute(sql,args)]
 def read_state(c,day):
     day=dayval(day)
@@ -194,6 +194,7 @@ def undo(c):
     if not r: raise ValueError("אין פעולה לביטול")
     data=json.loads(r["payload"])
     pin=extended_day(c)
+    policy=c.execute("SELECT value FROM settings WHERE key='sync_conflict_policy'").fetchone()
     for t in reversed(UNDO_TABLES): c.execute("DELETE FROM "+t)
     for t in UNDO_TABLES:
         for row in data.get(t,[]):
@@ -201,6 +202,8 @@ def undo(c):
             c.execute("INSERT INTO "+t+"("+",".join(cols)+") VALUES ("+",".join("?" for _ in cols)+")", [row[k] for k in cols])
     c.execute("DELETE FROM settings WHERE key='extended_day'")
     if pin: c.execute("INSERT INTO settings VALUES ('extended_day',?)",(pin,))
+    c.execute("DELETE FROM settings WHERE key='sync_conflict_policy'")
+    if policy: c.execute("INSERT INTO settings VALUES ('sync_conflict_policy',?)",(policy[0],))
     c.execute("DELETE FROM undo_log WHERE id=?",(r["id"],))
     normalize_completed_history(c)
 def completion_value(value):
@@ -265,7 +268,7 @@ def snooze_reminder(task_id,token,when):
         record_undo(c,{"action":"reminder_snooze","id":task_id})
         c.execute("UPDATE tasks SET reminder_at=?,reminder_token=? WHERE id=?",
                   (when.isoformat(timespec="seconds"),uuid.uuid4().hex,task_id))
-        sync_capture(c); c.commit()
+        sync_capture(c,False); c.commit()
         try: daily_backup(force=True)
         except Exception as e: safe_log("Reminder backup error:",repr(e))
 
@@ -515,7 +518,7 @@ def sync_once():
                 sync.mark_published(c,plan)
             packets=sync.read_packets(path,marker,known)
             with LOCK,contextlib.closing(connect()) as c:
-                if packets: backup(DATA/"backups"/"before-sync.sqlite3")
+                if packets or sync.unresolved(c): backup(DATA/"backups"/"before-sync.sqlite3")
                 with c:
                     c.execute("BEGIN IMMEDIATE")
                     if not sync.get(c,"joining"): sync_capture(c)
@@ -696,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
                 if sync.get(c,"workspace") and p.get("sync_revision")!=sync.get(c,"revision",0): raise ValueError("הנתונים השתנו בעקבות סנכרון. יש לרענן את הדף ולנסות שוב.")
                 c.execute("BEGIN IMMEDIATE"); rollover(c); sync_capture(c); c.commit()
                 daily_backup()
-                c.execute("BEGIN IMMEDIATE"); dispatch(c,p); sync_capture(c); result=read_state(c,operating_day(c) if p.get("action")=="extended_day" else p.get("view_day") or operating_day(c)); result["undo_id"]=(c.execute("SELECT MAX(id) FROM undo_log").fetchone()[0]); c.commit()
+                c.execute("BEGIN IMMEDIATE"); dispatch(c,p); sync_capture(c,p.get("action")=="extended_day"); result=read_state(c,operating_day(c) if p.get("action")=="extended_day" else p.get("view_day") or operating_day(c)); result["undo_id"]=(c.execute("SELECT MAX(id) FROM undo_log").fetchone()[0]); c.commit()
                 try: daily_backup(force=True)
                 except Exception as e:
                     safe_log("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
