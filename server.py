@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""Local task manager. Python 3.10+, standard library only."""
+import argparse
+import base64
+import hashlib
+import uuid
+import sys
+import wave
+import io
+import contextlib
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, parse_qs
+import webbrowser
+import urllib.request
+
+VERSION = "5.5.0"
+import sync_engine as sync
+import updates
+import subprocess
+SYNC_WAKE = threading.Event()
+SYNC_RUN = threading.Lock()
+STOP_EVENT = threading.Event()
+UPDATE_LOCK = threading.Lock()
+
+BASE = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("TASK_MANAGER_DATA", str(Path.home() / "TaskManagerData"))).expanduser().resolve()
+DB = DATA / "tasks.sqlite3"
+LOCK = threading.RLock()
+REMINDER_STATUS = "מנגנון תזכורות שולחני מתחיל"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL, pos INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL REFERENCES categories(id), title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL CHECK(priority IN ('normal','high','low')), planned TEXT NOT NULL, deadline TEXT, pos INTEGER NOT NULL, created TEXT NOT NULL, completed_at TEXT, deleted_at TEXT);
+CREATE TABLE IF NOT EXISTS daily(day TEXT NOT NULL, task_id INTEGER NOT NULL REFERENCES tasks(id), title TEXT NOT NULL, category_name TEXT NOT NULL, category_id INTEGER NOT NULL, priority TEXT NOT NULL, deadline TEXT, status TEXT NOT NULL CHECK(status IN ('pending','treated','completed','rescheduled','cancelled')), event_at TEXT, pos INTEGER NOT NULL, category_pos INTEGER NOT NULL, PRIMARY KEY(day, task_id));
+CREATE TABLE IF NOT EXISTS completion_meta(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), day TEXT NOT NULL, old_status TEXT, old_event TEXT);
+CREATE TABLE IF NOT EXISTS completion_future(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS undo_log(id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, action TEXT NOT NULL, task_id INTEGER, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sounds(id TEXT PRIMARY KEY, name TEXT NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS reminder_delivered(token TEXT PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS task_day ON tasks(planned,category_id,pos);
+CREATE INDEX IF NOT EXISTS daily_day ON daily(day,category_pos,pos);
+"""
+def now(): return dt.datetime.now().replace(microsecond=0)
+def today(): return dt.date.today().isoformat()
+def stamp(): return now().isoformat()
+def dayval(value):
+    if not isinstance(value,str): raise ValueError("יש להזין תאריך תקין")
+    d=dt.date.fromisoformat(value)
+    if d.isoformat()!=value: raise ValueError("תאריך לא תקין")
+    return value
+def deadlineval(value):
+    if value in ("",None): return None
+    if not isinstance(value,str): raise ValueError("מועד סיום לא תקין")
+    if len(value)==10: return dayval(value)+"T23:59"
+    d=dt.datetime.fromisoformat(value)
+    if d.tzinfo or d.isoformat(timespec="minutes")!=value: raise ValueError("מועד סיום לא תקין")
+    return value
+def textval(value, limit=300):
+    if not isinstance(value,str) or not value.strip() or len(value.strip())>limit: raise ValueError("יש להזין טקסט תקין")
+    return value.strip()
+def connect():
+    c=sqlite3.connect(DB,timeout=15)
+    c.row_factory=sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA busy_timeout=15000")
+    return c
+def init():
+    DATA.mkdir(parents=True,exist_ok=True)
+    if DB.exists():
+        with contextlib.closing(connect()) as probe:
+            old_cols={r[1] for r in probe.execute("PRAGMA table_info(tasks)")}
+            old_future=probe.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='completion_future'").fetchone()
+            old_sync=probe.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_config'").fetchone()
+        if old_cols and not old_sync:
+            backup(DATA/"backups"/("before-v5.3.0-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
+        if old_cols and not old_future:
+            backup(DATA/"backups"/("before-v5.1.1-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
+        if old_cols and "reminder_at" not in old_cols:
+            backup(DATA/"backups"/("before-v2-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
+    with contextlib.closing(connect()) as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript(SCHEMA)
+        with c:
+            cols={r[1] for r in c.execute("PRAGMA table_info(tasks)")}
+            for col in ("reminder_at","reminder_token"):
+                if col not in cols: c.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
+            if not c.execute("SELECT 1 FROM settings WHERE key='last_day'").fetchone():
+                c.executemany("INSERT INTO settings VALUES (?,?)",[("last_day",today()),("near_hours","24")])
+                c.executemany("INSERT INTO categories(name,pos) VALUES (?,?)",[(n,i) for i,n in enumerate(["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע","הוצאות קבלות"])])
+            normalize_completed_history(c)
+        sync.init(c)
+def active_sql(): return "completed_at IS NULL AND deleted_at IS NULL"
+def task(c,i):
+    r=c.execute("SELECT * FROM tasks WHERE id=? AND "+active_sql(),(i,)).fetchone()
+    if not r: raise ValueError("המשימה אינה פעילה")
+    return r
+def category(c,i):
+    r=c.execute("SELECT * FROM categories WHERE id=? AND deleted=0",(i,)).fetchone()
+    if not r: raise ValueError("הקטגוריה אינה קיימת")
+    return r
+def snapshot(c,day):
+    c.execute("""INSERT OR IGNORE INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,pos,category_pos)
+      SELECT ?,t.id,t.title,k.name,k.id,t.priority,t.deadline,'pending',t.pos,k.pos FROM tasks t JOIN categories k ON k.id=t.category_id
+      WHERE t.planned=? AND t.completed_at IS NULL AND t.deleted_at IS NULL""",(day,day))
+def refresh(c,day):
+    snapshot(c,day)
+    # If a task is moved away and then returned today, recover its earlier treatment if any.
+    c.execute("""UPDATE daily SET status=CASE WHEN event_at IS NOT NULL THEN 'treated' ELSE 'pending' END
+      WHERE day=? AND status='rescheduled' AND task_id IN (SELECT id FROM tasks WHERE planned=? AND completed_at IS NULL AND deleted_at IS NULL)""",(day,day))
+    c.execute("""UPDATE daily SET (title,category_name,category_id,priority,deadline,pos,category_pos)=
+      (SELECT t.title,k.name,k.id,t.priority,t.deadline,t.pos,k.pos FROM tasks t JOIN categories k ON k.id=t.category_id WHERE t.id=daily.task_id)
+      WHERE day=? AND status IN ('pending','treated') AND task_id IN (SELECT id FROM tasks WHERE planned=? AND completed_at IS NULL AND deleted_at IS NULL)""",(day,day))
+def next_pos(c,cat,day):
+    return c.execute("SELECT COALESCE(MAX(pos),-1)+1 FROM tasks WHERE category_id=? AND planned=? AND "+active_sql(),(cat,day)).fetchone()[0]
+def extended_day(c):
+    r=c.execute("SELECT value FROM settings WHERE key='extended_day'").fetchone()
+    return r[0] if r else None
+def operating_day(c):
+    return c.execute("SELECT value FROM settings WHERE key='last_day'").fetchone()[0] if extended_day(c) else today()
+def action_stamp(c):
+    return (extended_day(c) or today())+"T"+now().strftime("%H:%M:%S")
+def rollover(c):
+    if sync.get(c,"joining"): return
+    current=operating_day(c)
+    last=c.execute("SELECT value FROM settings WHERE key='last_day'").fetchone()[0]
+    if last>current:
+        raise ValueError("שעון המחשב הוחזר לאחור. יש לתקן את התאריך לפני שינוי הנתונים.")
+    # Undo snapshots never cross an automatic day transition.
+    if last<current: c.execute("DELETE FROM undo_log")
+    earliest=c.execute("SELECT MIN(planned) FROM tasks WHERE "+active_sql()).fetchone()[0]
+    if earliest and earliest<last: last=earliest
+    # Process each missed day, including days the program was closed.
+    while last<current:
+        snapshot(c,last)
+        nxt=(dt.date.fromisoformat(last)+dt.timedelta(days=1)).isoformat()
+        rows=c.execute("SELECT id,category_id FROM tasks WHERE planned<=? AND "+active_sql()+" ORDER BY category_id,pos,id",(last,)).fetchall()
+        for r in rows:
+            c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(nxt,next_pos(c,r["category_id"],nxt),r["id"]))
+        last=nxt
+    c.execute("UPDATE settings SET value=? WHERE key='last_day'",(current,))
+    refresh(c,current)
+def sync_capture(c):
+    if sync.get(c,"workspace") and not sync.get(c,"joining"): sync.capture(c)
+def rows(c,sql,args=()): return [dict(r) for r in c.execute(sql,args)]
+def read_state(c,day):
+    day=dayval(day)
+    td=operating_day(c)
+    pin=extended_day(c)
+    cats=rows(c,"SELECT * FROM categories WHERE deleted=0 ORDER BY pos,id")
+    tasks=rows(c,"""SELECT t.*, COALESCE(d.status,'pending') status FROM tasks t LEFT JOIN daily d ON d.day=t.planned AND d.task_id=t.id
+      WHERE t.planned=? AND t.completed_at IS NULL AND t.deleted_at IS NULL ORDER BY t.pos,t.id""",(day,))
+    if pin and day==td:
+        for t in tasks:
+            old=c.execute("SELECT status FROM daily WHERE day=? AND task_id=?",(pin,t["id"])).fetchone()
+            t["status"]=old[0] if old and old[0] in ("pending","treated") else "pending"
+            t["registered_for_action"]=bool(old)
+    daily=rows(c,"SELECT * FROM daily WHERE day=? ORDER BY category_pos,pos,task_id",(day,))
+    archive=rows(c,"""SELECT t.*,COALESCE(d.category_name,k.name) category_name FROM tasks t JOIN categories k ON k.id=t.category_id
+      LEFT JOIN daily d ON d.task_id=t.id AND d.day=substr(t.completed_at,1,10) AND d.status='completed' WHERE t.completed_at IS NOT NULL ORDER BY t.completed_at DESC,t.id DESC""")
+    days=rows(c,"""SELECT day, COUNT(*) total,SUM(status='treated') treated,SUM(status='completed') completed,
+      SUM(status='pending') pending FROM daily GROUP BY day ORDER BY day DESC""")
+    return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=rows(c,"SELECT * FROM daily WHERE day=?",(pin,)) if pin else daily,server_now=stamp(),day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
+
+# User actions are atomic; snapshots exclude immutable sound blobs and delivered reminders.
+UNDO_TABLES=("settings","categories","tasks","daily","completion_meta","completion_future")
+def record_undo(c,p):
+    data={t:rows(c,"SELECT * FROM "+t) for t in UNDO_TABLES}
+    c.execute("INSERT INTO undo_log(day,action,task_id,payload) VALUES (?,?,?,?)",
+              (operating_day(c),p.get("action"),p.get("id"),json.dumps(data,ensure_ascii=False)))
+    c.execute("DELETE FROM undo_log WHERE id NOT IN (SELECT id FROM undo_log ORDER BY id DESC LIMIT 20)")
+def undo(c):
+    r=c.execute("SELECT * FROM undo_log ORDER BY id DESC LIMIT 1").fetchone()
+    if not r: raise ValueError("אין פעולה לביטול")
+    data=json.loads(r["payload"])
+    pin=extended_day(c)
+    for t in reversed(UNDO_TABLES): c.execute("DELETE FROM "+t)
+    for t in UNDO_TABLES:
+        for row in data.get(t,[]):
+            cols=list(row)
+            c.execute("INSERT INTO "+t+"("+",".join(cols)+") VALUES ("+",".join("?" for _ in cols)+")", [row[k] for k in cols])
+    c.execute("DELETE FROM settings WHERE key='extended_day'")
+    if pin: c.execute("INSERT INTO settings VALUES ('extended_day',?)",(pin,))
+    c.execute("DELETE FROM undo_log WHERE id=?",(r["id"],))
+    normalize_completed_history(c)
+def completion_value(value):
+    if not isinstance(value,str): raise ValueError("תאריך השלמה לא תקין")
+    x=dt.datetime.fromisoformat(value)
+    if x.tzinfo or len(value) not in (16,19) or x>now(): raise ValueError("מועד ההשלמה חייב להיות בעבר או כעת")
+    return x.isoformat(timespec="seconds")
+def stash_later_daily(c,i,day):
+    # Keep contradictory later journal rows out of the live journal, but retain
+    # exact snapshots for cancellation, undo, or a later completion-date edit.
+    later=rows(c,"SELECT * FROM daily WHERE task_id=? AND day>? ORDER BY day",(i,day))
+    if not later: return
+    saved=c.execute("SELECT payload FROM completion_future WHERE task_id=?",(i,)).fetchone()
+    by_day={r["day"]:r for r in json.loads(saved[0])} if saved else {}
+    by_day.update({r["day"]:r for r in later})
+    c.execute("INSERT OR REPLACE INTO completion_future VALUES (?,?)",
+              (i,json.dumps(list(by_day.values()),ensure_ascii=False)))
+    c.execute("DELETE FROM daily WHERE task_id=? AND day>?",(i,day))
+def restore_later_daily(c,i):
+    saved=c.execute("SELECT payload FROM completion_future WHERE task_id=?",(i,)).fetchone()
+    if not saved: return
+    for row in json.loads(saved[0]):
+        cols=list(row)
+        c.execute("INSERT OR IGNORE INTO daily("+",".join(cols)+") VALUES ("+",".join("?" for _ in cols)+")",[row[k] for k in cols])
+    c.execute("DELETE FROM completion_future WHERE task_id=?",(i,))
+def normalize_completed_history(c):
+    # Also repair inconsistent records left by previous versions or old undo snapshots.
+    for r in c.execute("""SELECT DISTINCT t.id,substr(t.completed_at,1,10) AS day
+        FROM tasks t JOIN daily d ON d.task_id=t.id
+        WHERE t.completed_at IS NOT NULL AND d.day>substr(t.completed_at,1,10)""").fetchall():
+        stash_later_daily(c,r["id"],r["day"])
+def set_completion(c,r,value):
+    value=completion_value(value); day=value[:10]; i=r["id"]
+    old=r["completed_at"]
+    if old and old[:10]==day:
+        c.execute("UPDATE daily SET event_at=? WHERE day=? AND task_id=? AND status='completed'",(value,day,i))
+    else:
+        if old:
+            restore_later_daily(c,i)
+            m=c.execute("SELECT * FROM completion_meta WHERE task_id=?",(i,)).fetchone()
+            if m and m["old_status"] is None:
+                c.execute("DELETE FROM daily WHERE day=? AND task_id=? AND status='completed'",(old[:10],i))
+            else:
+                c.execute("UPDATE daily SET status=?,event_at=? WHERE day=? AND task_id=? AND status='completed'",
+                          (m["old_status"] if m else "pending",m["old_event"] if m else None,old[:10],i))
+        prev=c.execute("SELECT status,event_at FROM daily WHERE day=? AND task_id=?",(day,i)).fetchone()
+        c.execute("INSERT OR REPLACE INTO completion_meta VALUES (?,?,?,?)",(i,day,prev["status"] if prev else None,prev["event_at"] if prev else None))
+        k=c.execute("SELECT * FROM categories WHERE id=?",(r["category_id"],)).fetchone()
+        c.execute("""INSERT INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,event_at,pos,category_pos)
+            VALUES (?,?,?,?,?,?,?,'completed',?,?,?) ON CONFLICT(day,task_id) DO UPDATE SET status='completed',event_at=excluded.event_at""",
+            (day,i,r["title"],k["name"],k["id"],r["priority"],r["deadline"],value,r["pos"],k["pos"]))
+    c.execute("UPDATE tasks SET completed_at=? WHERE id=?",(value,i))
+    stash_later_daily(c,i,day)
+def snooze_reminder(task_id,token,when):
+    if not isinstance(when,dt.datetime) or when.tzinfo or when<=now():
+        raise ValueError("יש לבחור מועד עתידי")
+    with LOCK,contextlib.closing(connect()) as c:
+        c.execute("BEGIN IMMEDIATE"); rollover(c)
+        if sync.get(c,"joining"): raise ValueError("יש להמתין לסנכרון הראשוני")
+        r=task(c,task_id)
+        if r["reminder_token"]!=token: raise ValueError("התזכורת השתנתה או הוסרה")
+        record_undo(c,{"action":"reminder_snooze","id":task_id})
+        c.execute("UPDATE tasks SET reminder_at=?,reminder_token=? WHERE id=?",
+                  (when.isoformat(timespec="seconds"),uuid.uuid4().hex,task_id))
+        sync_capture(c); c.commit()
+        try: daily_backup(force=True)
+        except Exception as e: print("Reminder backup error:",repr(e))
+
+def save_sounds(c,p):
+    for k,v in p.get("sounds",{}).items():
+        if k not in ("high","normal","low"): raise ValueError("עדיפות לא תקינה")
+        if v is None:
+            c.execute("DELETE FROM settings WHERE key=?",("sound_"+k,)); continue
+        name=textval(v.get("name"),255)
+        raw=base64.b64decode(v.get("data",""),validate=True)
+        if len(raw)>5*1024*1024: raise ValueError("קובץ צליל גדול מדי (5MB)")
+        # PCM WAV works with Windows winsound without external codecs.
+        try:
+            with wave.open(io.BytesIO(raw),"rb") as f:
+                if f.getnframes()==0: raise ValueError()
+        except Exception: raise ValueError("יש לבחור קובץ WAV תקין (PCM)")
+        digest=hashlib.sha256(raw).hexdigest()
+        c.execute("INSERT OR IGNORE INTO sounds VALUES (?,?,?)",(digest,name,raw))
+        c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",("sound_"+k,digest))
+def dispatch(c,p):
+    if p.get("action")=="undo": undo(c); rollover(c); return
+    if p.get("action")=="extended_day":
+        # Mode switches must not rewind task snapshots or resurrect a prior mode on undo.
+        value=p.get("day")
+        if value is not None:
+            value=dayval(value)
+            if value>today(): raise ValueError("לא ניתן להאריך יום עתידי")
+            c.execute("INSERT OR REPLACE INTO settings VALUES ('extended_day',?)",(value,))
+        else:
+            c.execute("DELETE FROM settings WHERE key='extended_day'")
+        # Undo snapshots include settings; retain the selected mode through undo.
+        rollover(c)
+        return
+    last=c.execute("SELECT * FROM undo_log ORDER BY id DESC LIMIT 1").fetchone()
+    if p.get("action")=="purge_task":
+        act(c,p)
+        # Remove all snapshots containing the permanently deleted task, without restoring it later.
+        c.execute("DELETE FROM undo_log")
+        return
+    if p.get("action")=="completion_cancel":
+        if last and last["action"]=="complete" and last["task_id"]==p.get("id") and last["id"]==p.get("undo_id"):
+            act(c,p)
+            c.execute("DELETE FROM undo_log WHERE id=?",(last["id"],))
+        else:
+            record_undo(c,p)
+            act(c,p)
+        return
+    merge=(p.get("action")=="completion_edit" and p.get("merge") is True and last and
+           last["action"]=="complete" and last["task_id"]==p.get("id") and last["id"]==p.get("undo_id"))
+    if not merge: record_undo(c,p)
+    act(c,p)
+
+class HistoryResetRequired(ValueError):
+    pass
+
+def act(c,p):
+    a=p.get("action"); td=operating_day(c); pin=extended_day(c)
+    if a=="category_add":
+        c.execute("INSERT INTO categories(id,name,pos) VALUES (?,?,(SELECT COALESCE(MAX(pos),-1)+1 FROM categories))",(sync.uid(c,"categories"),textval(p.get("name"))))
+    elif a=="category_edit":
+        k=category(c,p.get("id")); c.execute("UPDATE categories SET name=? WHERE id=?",(textval(p.get("name")),k["id"]))
+    elif a=="category_delete":
+        k=category(c,p.get("id"))
+        if c.execute("SELECT 1 FROM tasks WHERE category_id=? AND "+active_sql(),(k["id"],)).fetchone(): raise ValueError("יש להעביר או להסיר את כל המשימות הפעילות בקטגוריה לפני הסרתה.")
+        c.execute("UPDATE categories SET deleted=1 WHERE id=?",(k["id"],))
+    elif a=="category_order":
+        ids=p.get("ids"); existing=[r[0] for r in c.execute("SELECT id FROM categories WHERE deleted=0")]
+        if not isinstance(ids,list) or sorted(ids)!=sorted(existing): raise ValueError("סדר קטגוריות לא תקין; יש לרענן")
+        c.executemany("UPDATE categories SET pos=? WHERE id=?",[(i,k) for i,k in enumerate(ids)])
+    elif a in ("task_add","task_edit"):
+        cat=category(c,p.get("category_id"))["id"]; title=textval(p.get("title")); day=dayval(p.get("planned"))
+        if day<td: raise ValueError("לא ניתן לתכנן משימה לתאריך שעבר")
+        priority=p.get("priority")
+        if priority not in ("normal","high","low"): raise ValueError("עדיפות לא תקינה")
+        deadline=deadlineval(p.get("deadline")); reminder=deadlineval(p.get("reminder_at")); notes=p.get("notes","")
+        if not isinstance(notes,str) or len(notes)>10000: raise ValueError("הערות ארוכות מדי")
+        if a=="task_add":
+            c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token) VALUES (?,?,?,?,?,?,?,?,?,?,?)",(sync.uid(c,"tasks"),cat,title,notes,priority,day,deadline,next_pos(c,cat,day),stamp(),reminder,uuid.uuid4().hex if reminder else None))
+        else:
+            r=task(c,p.get("id"))
+            if day!=r["planned"]:
+                # A new planned date supersedes all earlier journal entries for this task.
+                earlier=c.execute("SELECT 1 FROM daily WHERE task_id=? AND day<? LIMIT 1",(r["id"],day)).fetchone()
+                if earlier and p.get("confirm_history_reset") is not True:
+                    raise HistoryResetRequired("עדכון התאריך ימחק רשומות ממסד הנתונים עד לתאריך שבחרת. האם לאשר?")
+                if earlier:
+                    c.execute("DELETE FROM daily WHERE task_id=? AND day<?",(r["id"],day))
+            if reminder and r["reminder_at"] and reminder==r["reminder_at"][:16]: reminder=r["reminder_at"]
+            pos=r["pos"] if (cat,day)==(r["category_id"],r["planned"]) else next_pos(c,cat,day)
+            c.execute("UPDATE tasks SET category_id=?,title=?,notes=?,priority=?,planned=?,deadline=?,pos=?,reminder_at=?,reminder_token=? WHERE id=?",(cat,title,notes,priority,day,deadline,pos,reminder,r["reminder_token"] if reminder==r["reminder_at"] else uuid.uuid4().hex if reminder else None,r["id"]))
+    elif a=="task_order":
+        day=dayval(p.get("day")); cat=category(c,p.get("category_id"))["id"]; r=task(c,p.get("id")); ids=p.get("ids")
+        if r["planned"]!=day or day<td: raise ValueError("לא ניתן לשנות את סדר המשימה בתאריך זה")
+        existing=[x[0] for x in c.execute("SELECT id FROM tasks WHERE planned=? AND category_id=? AND "+active_sql(),(day,cat))]
+        if r["id"] not in existing: existing.append(r["id"])
+        if not isinstance(ids,list) or sorted(ids)!=sorted(existing): raise ValueError("סדר משימות לא תקין; יש לרענן")
+        c.execute("UPDATE tasks SET category_id=? WHERE id=?",(cat,r["id"]))
+        c.executemany("UPDATE tasks SET pos=? WHERE id=?",[(i,x) for i,x in enumerate(ids)])
+    elif a in ("treated","treated_next","untreated","complete","task_delete"):
+        r=task(c,p.get("id"))
+        target=pin or td
+        event=action_stamp(c)
+        if pin:
+            if not c.execute("SELECT 1 FROM daily WHERE day=? AND task_id=?",(pin,r["id"])).fetchone():
+                raise ValueError("משימה זו לא רשומה ביום זה, בטל מצב 'הארך יום' לפני סימון פעולות במשימה זו")
+        elif a!="task_delete" and r["planned"]!=td:
+            raise ValueError("אפשר לסמן טיפול או השלמה רק במשימות של היום")
+        if a=="task_delete":
+            c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,r["id"]))
+            if pin or r["planned"]==td:
+                c.execute("UPDATE daily SET status='cancelled' WHERE day=? AND task_id=?",(target,r["id"]))
+        elif a=="complete":
+            set_completion(c,r,event)
+        elif a in ("treated","treated_next"):
+            if a=="treated_next":
+                c.execute("UPDATE daily SET status='treated',event_at=COALESCE(event_at,?) WHERE day=? AND task_id=?",(event,target,r["id"]))
+                # For retrospective actions, do not move a task back into an elapsed day.
+                nxt=max(r["planned"],td,(dt.date.fromisoformat(target)+dt.timedelta(days=1)).isoformat())
+                if nxt!=r["planned"]:
+                    c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(nxt,next_pos(c,r["category_id"],nxt),r["id"]))
+            else:
+                c.execute("UPDATE daily SET status='treated',event_at=? WHERE day=? AND task_id=?",(event,target,r["id"]))
+        else:
+            c.execute("UPDATE daily SET status='pending',event_at=NULL WHERE day=? AND task_id=?",(target,r["id"]))
+    elif a=="purge_task":
+        i=p.get("id")
+        if pin and p.get("from_work") and not c.execute("SELECT 1 FROM daily WHERE day=? AND task_id=?",(pin,i)).fetchone():
+            raise ValueError("משימה זו לא רשומה ביום זה, בטל מצב 'הארך יום' לפני סימון פעולות במשימה זו")
+        r=c.execute("SELECT * FROM tasks WHERE id=?",(i,)).fetchone()
+        if not r: raise ValueError("המשימה אינה קיימת")
+        c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
+        c.execute("DELETE FROM completion_future WHERE task_id=?",(i,))
+        c.execute("DELETE FROM daily WHERE task_id=?",(i,))
+        if r["reminder_token"]: c.execute("DELETE FROM reminder_delivered WHERE token=?",(r["reminder_token"],))
+        c.execute("DELETE FROM tasks WHERE id=?",(i,))
+    elif a=="completion_cancel":
+        i=p.get("id")
+        r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL",(i,)).fetchone()
+        if not r or r["completed_at"]!=p.get("completed_at"): raise ValueError("מועד ההשלמה השתנה בחלון אחר; יש לרענן.")
+        m=c.execute("SELECT * FROM completion_meta WHERE task_id=?",(i,)).fetchone()
+        if not m: raise ValueError("לא נמצא מצב קודם של המשימה")
+        if m["old_status"] is None:
+            c.execute("DELETE FROM daily WHERE day=? AND task_id=? AND status='completed'",(m["day"],i))
+        else:
+            c.execute("UPDATE daily SET status=?,event_at=? WHERE day=? AND task_id=? AND status='completed'",(m["old_status"],m["old_event"],m["day"],i))
+        c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
+        c.execute("UPDATE tasks SET completed_at=NULL WHERE id=?",(i,))
+        restore_later_daily(c,i)
+        # A dialog can remain open across midnight.
+        if r["planned"]<td:
+            d=r["planned"]
+            while d<td:
+                snapshot(c,d)
+                d=(dt.date.fromisoformat(d)+dt.timedelta(days=1)).isoformat()
+                c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(d,next_pos(c,r["category_id"],d),i))
+    elif a=="completion_edit":
+        r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL",(p.get("id"),)).fetchone()
+        if not r: raise ValueError("המשימה אינה בארכיון")
+        set_completion(c,r,p.get("completed_at"))
+    elif a=="settings":
+        v=p.get("near_hours")
+        if type(v) is not int or not 0<=v<=8760: raise ValueError("יש להזין מספר שעות שלם בין 0 ל-8760")
+        c.execute("UPDATE settings SET value=? WHERE key='near_hours'",(str(v),))
+        save_sounds(c,p)
+    else: raise ValueError("פעולה לא מוכרת")
+    refresh(c,td)
+
+def backup(path):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    temp=path.with_name(path.name+".tmp")
+    try:
+        with contextlib.closing(connect()) as src, contextlib.closing(sqlite3.connect(temp)) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA integrity_check").fetchone()[0]!="ok": raise RuntimeError("Backup integrity check failed")
+        os.replace(temp,path)
+    finally:
+        if temp.exists(): temp.unlink()
+def daily_backup(force=False):
+    folder=DATA/"backups"; target=folder/f"tasks-{today()}.sqlite3"
+    if force or not target.exists(): backup(target)
+def restore(path):
+    path=path.resolve()
+    if path==DB or not path.is_file(): raise ValueError("Invalid backup path")
+    # Run only with the application stopped.
+    with contextlib.closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as src:
+        if src.execute("PRAGMA integrity_check").fetchone()[0]!="ok": raise ValueError("Backup damaged")
+        tables={r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"settings","categories","tasks","daily"}<=tables: raise ValueError("Not a task manager backup")
+        if "sync_config" in tables and src.execute("SELECT 1 FROM sync_config WHERE key='workspace'").fetchone():
+            raise ValueError("גיבוי של סביבת סנכרון לא ניתן לשחזור רגיל; יש לשמור אותו ולבצע שחזור מבוקר")
+        init()
+        with contextlib.closing(connect()) as dst:
+            if sync.get(dst,"workspace"): raise ValueError("לא ניתן לשחזר גיבוי מעל סביבת סנכרון פעילה")
+        backup(DATA/"backups"/("before-restore-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
+        with contextlib.closing(connect()) as dst: src.backup(dst)
+        init()
+        with contextlib.closing(connect()) as dst, dst: sync.put(dst,"device",uuid.uuid4().hex)
+
+
+def sync_once():
+    # Local writes remain available during shared-folder I/O.
+    with SYNC_RUN:
+        try:
+            with LOCK,contextlib.closing(connect()) as c:
+                if not sync.get(c,"enabled"): return
+                with c:
+                    c.execute("BEGIN IMMEDIATE")
+                    if not sync.get(c,"joining"):
+                        rollover(c); sync_capture(c)
+                    plan=sync.export_plan(c)
+                    path=Path(sync.get(c,"path"))
+                    known={r[0] for r in c.execute("SELECT id FROM sync_files")}
+            marker=sync.publish(path,plan)
+            with LOCK,contextlib.closing(connect()) as c, c:
+                sync.mark_published(c,plan)
+            packets=sync.read_packets(path,marker,known)
+            with LOCK,contextlib.closing(connect()) as c:
+                if packets: backup(DATA/"backups"/"before-sync.sqlite3")
+                with c:
+                    c.execute("BEGIN IMMEDIATE")
+                    if not sync.get(c,"joining"): sync_capture(c)
+                    changed=sync.ingest_packets(c,packets)
+                    rollover(c); sync_capture(c)
+                    plan=sync.export_plan(c)
+                if changed: daily_backup(force=True)
+            sync.publish(path,plan)
+            with LOCK,contextlib.closing(connect()) as c, c:
+                sync.mark_published(c,plan)
+                sync.put(c,"last",stamp()); sync.put(c,"error","")
+        except Exception as e:
+            with LOCK,contextlib.closing(connect()) as c, c: sync.put(c,"error",str(e))
+            print("Sync:",repr(e),flush=True)
+def sync_request(p):
+    op=p.get("op")
+    if op=="browse":
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            result=Path(d)/"folder.txt"
+            subprocess.run([sys.executable,str(BASE/"choose_folder.pyw"),str(result)],check=True,timeout=300,
+                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            return {"path":result.read_text(encoding="utf-8") if result.exists() else None}
+    if op=="status":
+        with LOCK,contextlib.closing(connect()) as c: return sync.status(c)
+    if op=="now":
+        sync_once()
+    elif op=="configure":
+        with SYNC_RUN, LOCK,contextlib.closing(connect()) as c:
+            backup(DATA/"backups"/"before-sync-setup.sqlite3")
+            with c:
+                c.execute("BEGIN IMMEDIATE")
+                if p.get("enabled") is False:
+                    if sync.get(c,"joining"): raise ValueError("יש להשלים תחילה את ההצטרפות")
+                    sync.put(c,"enabled",False)
+                else: sync.configure(c,p,DATA)
+        if p.get("enabled"): sync_once()
+    elif op=="resolve":
+        with SYNC_RUN, LOCK,contextlib.closing(connect()) as c:
+            if sync.get(c,"joining"): raise ValueError("יש להמתין להצטרפות")
+            with c:
+                c.execute("BEGIN IMMEDIATE")
+                sync.resolve(c,p["entity"],p["choice"],p["expected"])
+                rollover(c); sync_capture(c)
+                c.execute("DELETE FROM undo_log")
+                sync.put(c,"revision",sync.get(c,"revision",0)+1)
+        sync_once()
+    else: raise ValueError("פעולת סנכרון לא מוכרת")
+    SYNC_WAKE.set()
+    with LOCK,contextlib.closing(connect()) as c: return sync.status(c)
+def sync_worker():
+    try:
+        with LOCK,contextlib.closing(connect()) as c:
+            initial=sync.get(c,"enabled",False) and sync.get(c,"startup",True)
+        if initial: sync_once()
+        while not STOP_EVENT.is_set():
+            with LOCK,contextlib.closing(connect()) as c:
+                enabled=sync.get(c,"enabled",False); interval=sync.get(c,"interval",60)
+            if SYNC_WAKE.wait(interval*60 if enabled and interval else 3600):
+                SYNC_WAKE.clear()
+                continue
+            if STOP_EVENT.is_set(): break
+            if enabled and interval: sync_once()
+    except Exception as e: print("Sync worker:",repr(e),flush=True)
+
+
+def install_root():
+    path=os.environ.get("TASK_MANAGER_INSTALL_ROOT")
+    if not path: raise ValueError("יש להתקין את התוכנה באמצעות המתקין החדש כדי להפעיל עדכונים")
+    root=Path(path)
+    if not (root/"controller.pyw").is_file(): raise ValueError("מנגנון ההתקנה אינו זמין")
+    return root
+def launch_update_check(manual=False):
+    root=install_root()
+    with UPDATE_LOCK:
+        subprocess.Popen([sys.executable,str(root/"controller.pyw"),"--check"]+(["--manual"] if manual else []),
+                         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+def update_request(p):
+    root=install_root(); op=p.get("op")
+    if op=="status": return updates.status(root)
+    if op=="configure":
+        updates.save_config(root,p.get("automatic") is True)
+        return updates.status(root)
+    if op=="check":
+        updates.set_status(root,"בודק עדכונים ב-GitHub…")
+        launch_update_check(True)
+        return updates.status(root)
+    raise ValueError("פעולה לא מוכרת")
+def update_worker():
+    if STOP_EVENT.wait(15): return
+    while not STOP_EVENT.is_set():
+        try:
+            root=install_root()
+            if updates.config(root).get("automatic"): launch_update_check()
+        except Exception as e: print("Update worker:",repr(e),flush=True)
+        if STOP_EVENT.wait(3600): return
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_bytes(self,data,ctype="application/json; charset=utf-8",code=200,extra=None):
+        self.send_response(code); self.send_header("Content-Type",ctype); self.send_header("Content-Length",str(len(data)))
+        self.send_header("Cache-Control","no-store, no-cache, must-revalidate, max-age=0"); self.send_header("Pragma","no-cache"); self.send_header("Expires","0"); self.send_header("X-TaskManager-Version",VERSION); self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Content-Security-Policy","default-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+        for k,v in (extra or {}).items(): self.send_header(k,v)
+        self.end_headers(); self.wfile.write(data)
+    def reply(self,value,code=200): self.send_bytes(json.dumps(value,ensure_ascii=False).encode(),code=code)
+    def local(self):
+        return self.headers.get("Host","") in (f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}")
+    def do_GET(self):
+        if not self.local(): return self.reply({"error":"Invalid host"},403)
+        u=urlsplit(self.path)
+        try:
+            if u.path=="/api/version":
+                return self.reply({"application":"TaskManager","version":VERSION})
+            if u.path in ("/","/app.js","/style.css"):
+                file,typ={"/":("index.html","text/html"),"/app.js":("app.js","application/javascript"),"/style.css":("style.css","text/css")}[u.path]
+                return self.send_bytes((BASE/file).read_bytes(),typ+"; charset=utf-8")
+            if u.path=="/api/state":
+                with LOCK,contextlib.closing(connect()) as c:
+                    c.execute("BEGIN IMMEDIATE"); rollover(c)
+                    sync_capture(c); result=read_state(c,parse_qs(u.query).get("day",[operating_day(c)])[0]); c.commit(); daily_backup()
+                return self.reply(result)
+            if u.path=="/api/backup":
+                with LOCK,contextlib.closing(connect()) as c:
+                    c.execute("BEGIN IMMEDIATE"); rollover(c); sync_capture(c); c.commit(); daily_backup()
+                    with tempfile.TemporaryDirectory() as tmp:
+                        p=Path(tmp)/"backup.sqlite3"; backup(p); data=p.read_bytes()
+                return self.send_bytes(data,"application/octet-stream",extra={"Content-Disposition":f'attachment; filename="tasks-{today()}.sqlite3"'})
+            return self.reply({"error":"Not found"},404)
+        except (ValueError,TypeError) as e: return self.reply({"error":str(e)},400)
+        except Exception as e:
+            print("GET error:",repr(e)); return self.reply({"error":"שגיאה בשרת. הנתונים לא נמחקו."},500)
+    def do_POST(self):
+        if not self.local() or self.headers.get("Origin") not in (None,f"http://{self.headers.get('Host')}") or self.headers.get_content_type()!="application/json":
+            return self.reply({"error":"Forbidden"},403)
+        if self.headers.get("X-TaskManager-Version")!=VERSION:
+            return self.reply({"error":"גרסת הדף אינה תואמת לשרת. יש לסגור כרטיסיות ישנות ולהפעיל את הגרסה החדשה."},409)
+        if self.path=="/api/shutdown":
+            STOP_EVENT.set(); SYNC_WAKE.set()
+            with LOCK: self.reply({"stopping":True})
+            return
+        if STOP_EVENT.is_set(): return self.reply({"error":"התוכנה מתעדכנת או נסגרת. נסה שוב לאחר הפעלה."},503)
+        if self.path not in ("/api/action","/api/sync","/api/update"): return self.reply({"error":"Not found"},404)
+        try:
+            n=int(self.headers.get("Content-Length","0"))
+            if not 0<n<=23000000: raise ValueError("בקשה לא תקינה")
+            p=json.loads(self.rfile.read(n))
+            if not isinstance(p,dict): raise ValueError("בקשה לא תקינה")
+            if self.path=="/api/sync": return self.reply(sync_request(p))
+            if self.path=="/api/update": return self.reply(update_request(p))
+            with LOCK,contextlib.closing(connect()) as c:
+                if STOP_EVENT.is_set(): return self.reply({"error":"התוכנה נסגרת. השינוי לא נשמר."},503)
+                if sync.get(c,"joining"): raise ValueError("יש להמתין לסנכרון הראשוני לפני שינוי נתונים")
+                if sync.get(c,"workspace") and p.get("sync_revision")!=sync.get(c,"revision",0): raise ValueError("הנתונים השתנו בעקבות סנכרון. יש לרענן את הדף ולנסות שוב.")
+                c.execute("BEGIN IMMEDIATE"); rollover(c); sync_capture(c); c.commit()
+                daily_backup()
+                c.execute("BEGIN IMMEDIATE"); dispatch(c,p); sync_capture(c); result=read_state(c,operating_day(c) if p.get("action")=="extended_day" else p.get("view_day") or operating_day(c)); result["undo_id"]=(c.execute("SELECT MAX(id) FROM undo_log").fetchone()[0]); c.commit()
+                try: daily_backup(force=True)
+                except Exception as e:
+                    print("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
+            return self.reply(result)
+        except HistoryResetRequired as e: return self.reply({"error":str(e),"code":"history_reset_required"},409)
+        except (ValueError,TypeError,KeyError,sqlite3.IntegrityError) as e: return self.reply({"error":str(e)},400)
+        except Exception as e:
+            print("POST error:",repr(e)); return self.reply({"error":"שגיאה בשרת; הפעולה לא אושרה."},500)
+    def log_message(self,*args): pass
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--port",type=int,default=8765)
+    ap.add_argument("--no-browser",action="store_true")
+    ap.add_argument("--no-desktop",action="store_true")
+    ap.add_argument("--restore",type=Path)
+    args=ap.parse_args()
+    if args.restore:
+        # Refuse a restore while any server is using the normal port.
+        try:
+            guard=ThreadingHTTPServer(("127.0.0.1",args.port),Handler)
+        except OSError as e:
+            raise RuntimeError("יש לסגור את התוכנה לפני שחזור גיבוי") from e
+        try: restore(args.restore)
+        finally: guard.server_close()
+        print("Restore complete")
+        return
+    STOP_EVENT.clear()
+    # Reserve the port before accessing the database, so another copy cannot migrate it.
+    try: srv=ThreadingHTTPServer(("127.0.0.1",args.port),Handler)
+    except OSError as e: raise RuntimeError("כתובת התוכנה תפוסה. יש לסגור את הגרסה הקודמת.") from e
+    worker=None
+    try:
+        init()
+        with LOCK,contextlib.closing(connect()) as c:
+            c.execute("BEGIN IMMEDIATE"); rollover(c); sync_capture(c); c.commit(); daily_backup()
+        url=f"http://127.0.0.1:{args.port}/?v={VERSION}"
+        print(f"Task Manager {VERSION}: {url} | Data: {DB}",flush=True)
+        worker=threading.Thread(target=srv.serve_forever,daemon=True)
+        worker.start()
+        sync_thread=threading.Thread(target=sync_worker,daemon=True); sync_thread.start()
+        if os.environ.get("TASK_MANAGER_INSTALL_ROOT"):
+            threading.Thread(target=update_worker,daemon=True).start()
+        if not args.no_browser: webbrowser.open(url)
+        if not args.no_desktop:
+            try:
+                from reminders import run_desktop
+                run_desktop(sys.modules[__name__])
+            except Exception as e:
+                globals()["REMINDER_STATUS"]="תזכורות שולחניות אינן זמינות: "+str(e)
+                print("Desktop reminders unavailable:",repr(e),flush=True)
+                STOP_EVENT.wait()
+        else:
+            globals()["REMINDER_STATUS"]="תזכורות שולחניות כבויות במצב בדיקה"
+            STOP_EVENT.wait()
+    except KeyboardInterrupt: pass
+    finally:
+        if worker is not None:
+            srv.shutdown()
+            worker.join()
+        srv.server_close()
+
+if __name__=="__main__": main()

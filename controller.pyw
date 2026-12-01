@@ -1,0 +1,179 @@
+"""Stable local installer/launcher. Never execute programs directly from OneDrive."""
+import argparse, contextlib, datetime, json, os, socket, sqlite3, subprocess, sys, time, traceback, urllib.request, webbrowser
+from pathlib import Path
+import updates
+
+ROOT=Path(__file__).resolve().parent
+DATA=Path(os.environ.get("TASK_MANAGER_DATA",str(Path.home()/"TaskManagerData"))).expanduser().resolve()
+URL="http://127.0.0.1:8765"
+OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+FLAGS=getattr(subprocess,"CREATE_NO_WINDOW",0)
+def notify(text):
+    if os.environ.get("TASK_MANAGER_NO_UI")=="1":
+        print(text,flush=True); return
+    if os.name=="nt":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None,str(text),"Task Manager",0x40|0x40000)
+    else: print(text,flush=True)
+@contextlib.contextmanager
+def locked():
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with (ROOT/"controller.lock").open("a+b") as f:
+        f.seek(0,2)
+        if f.tell()==0: f.write(b"0"); f.flush()
+        f.seek(0)
+        if os.name=="nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+            try: yield
+            finally:
+                f.seek(0); msvcrt.locking(f.fileno(),msvcrt.LK_UNLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            try: yield
+            finally: fcntl.flock(f,fcntl.LOCK_UN)
+def port_busy():
+    try:
+        with socket.create_connection(("127.0.0.1",8765),timeout=.5): return True
+    except OSError: return False
+def running():
+    if not port_busy(): return None
+    try:
+        with OPENER.open(URL+"/api/version",timeout=2) as f: j=json.load(f)
+        if j.get("application")=="TaskManager":
+            updates.version_tuple(j["version"]); return j["version"]
+    except Exception: pass
+    return "unknown"
+def stop(v):
+    if v is None: return
+    if v=="unknown": raise RuntimeError("הכתובת תפוסה בידי תהליך לא מזוהה. לא יבוצע עדכון.")
+    req=urllib.request.Request(URL+"/api/shutdown",data=b"{}",headers={"Content-Type":"application/json","X-TaskManager-Version":v},method="POST")
+    with OPENER.open(req,timeout=8) as f: json.load(f)
+    for _ in range(100):
+        if not port_busy(): return
+        time.sleep(.2)
+    raise RuntimeError("השרת הקודם לא נסגר. לא הופעלה גרסה נוספת.")
+def current():
+    p=updates.read_json(ROOT/"current.json",{}) or {}
+    v=p.get("version")
+    if v:
+        updates.version_tuple(v)
+        if not (ROOT/"versions"/v/"server.py").is_file(): raise RuntimeError("גרסה מותקנת אינה זמינה")
+    return v
+def point(v):
+    updates.atomic(ROOT/"current.json",updates.jsonbytes({"version":v}))
+def backup():
+    db=DATA/"tasks.sqlite3"
+    if not db.is_file(): return
+    target=DATA/"backups"/("before-software-update-"+datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")+".sqlite3")
+    target.parent.mkdir(parents=True,exist_ok=True)
+    try:
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=20)) as src, contextlib.closing(sqlite3.connect(target)) as dst:
+            src.backup(dst)
+            if dst.execute("PRAGMA integrity_check").fetchone()[0]!="ok": raise RuntimeError("Backup failed integrity check")
+    except Exception:
+        target.unlink(missing_ok=True); raise
+def start(v):
+    if not v: raise RuntimeError("לא נמצאה גרסה מותקנת")
+    if running()==v: return
+    if port_busy(): raise RuntimeError("הכתובת תפוסה")
+    dest=ROOT/"versions"/v
+    env=os.environ.copy(); env["TASK_MANAGER_INSTALL_ROOT"]=str(ROOT); env["TASK_MANAGER_DATA"]=str(DATA)
+    DATA.mkdir(parents=True,exist_ok=True)
+    with (DATA/"server.log").open("ab") as log:
+        proc=subprocess.Popen([sys.executable,str(dest/"server.py"),"--no-browser"],cwd=dest,env=env,
+                              stdin=subprocess.DEVNULL,stdout=log,stderr=log,creationflags=FLAGS)
+    for _ in range(150):
+        if proc.poll() is not None: break
+        if running()==v:
+            # Verify both application version and database-backed state.
+            try:
+                with OPENER.open(URL+"/api/state",timeout=4) as f: state=json.load(f)
+                if state.get("version")==v: return
+            except Exception: pass
+        time.sleep(.2)
+    if proc.poll() is None:
+        if running()==v:
+            try: stop(v)
+            except Exception: pass
+        # Only terminate the child we started, not an unrelated process.
+        if proc.poll() is None: proc.terminate()
+        try: proc.wait(timeout=5)
+        except subprocess.TimeoutExpired: proc.kill(); proc.wait(timeout=5)
+    raise RuntimeError("הגרסה "+v+" לא עברה בדיקת הפעלה. ראה server.log")
+def activate(raw,automatic=False):
+    v=updates.inspect_release(raw); old=current(); live=running()
+    if live=="unknown": raise RuntimeError("הכתובת תפוסה בידי תוכנה לא מזוהה")
+    if old and updates.version_tuple(v)<updates.version_tuple(old): raise ValueError("לא ניתן להתקין גרסה ישנה יותר")
+    if live and updates.version_tuple(v)<updates.version_tuple(live): raise ValueError("לא ניתן להחליף שרת בגרסה ישנה יותר")
+    if automatic and (not old or live!=old): raise RuntimeError("עדכון אוטומטי יבוצע רק כשהגרסה המקומית פועלת")
+    updates.stage(ROOT,raw)
+    if old==v and live==v:
+        return v
+    # Restrict automatic replacement to packages explicitly marked schema-compatible.
+    # A data backup is mandatory; never silently restore it over live data.
+    if live: stop(live)
+    try:
+        backup()
+        start(v)
+        point(v)
+    except Exception:
+        try:
+            if running()==v: stop(v)
+            if old and old!=v: start(old)
+        except Exception: traceback.print_exc()
+        raise
+    return v
+def open_ui():
+    if os.environ.get("TASK_MANAGER_NO_UI")!="1": webbrowser.open(URL+"/")
+def run(args):
+    with locked():
+        if args.install:
+            raw=Path(args.install).read_bytes()
+            v=activate(raw)
+            open_ui()
+            notify("גרסה "+v+" הותקנה בהצלחה. הנתונים נשמרו בתיקייה הקיימת.")
+        elif args.check:
+            c=updates.config(ROOT)
+            if not args.manual and not c.get("automatic"): return
+            v=current()
+            if not v or running()!=v: return
+            item=updates.newest(ROOT,v)
+            if not item:
+                updates.set_status(ROOT,"לא נמצא עדכון חדש ב-GitHub"); return
+            new,raw=item
+            import hashlib
+            digest=hashlib.sha256(raw).hexdigest()
+            failed=updates.read_json(ROOT/"failed-update.json",{}) or {}
+            if not args.manual and failed.get("sha256")==digest: return
+            try: activate(raw,automatic=True)
+            except Exception:
+                updates.atomic(ROOT/"failed-update.json",updates.jsonbytes({"version":new,"sha256":digest}))
+                raise
+            (ROOT/"failed-update.json").unlink(missing_ok=True)
+            updates.set_status(ROOT,"הותקנה גרסה "+new)
+        elif args.stop:
+            v=running()
+            if v: stop(v)
+        else:
+            v=current()
+            if not v: raise RuntimeError("יש להפעיל תחילה את מתקין התוכנה")
+            start(v)
+            if not args.background: open_ui()
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    g=p.add_mutually_exclusive_group()
+    g.add_argument("--install"); g.add_argument("--check",action="store_true"); g.add_argument("--stop",action="store_true")
+    p.add_argument("--manual",action="store_true"); p.add_argument("--background",action="store_true")
+    a=p.parse_args()
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with (ROOT/"controller.log").open("a",encoding="utf-8",buffering=1) as log:
+        sys.stdout=sys.stderr=log
+        try: run(a)
+        except Exception as e:
+            traceback.print_exc()
+            try: updates.set_status(ROOT,str(e))
+            except Exception: pass
+            if not a.check and not a.background: notify("הפעולה נכשלה:\n"+str(e)+"\n\n"+str(ROOT/"controller.log"))
+            sys.exit(1)

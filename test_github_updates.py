@@ -1,0 +1,112 @@
+"""Tests using generated temporary key and mock GitHub downloads. No real network."""
+import contextlib, io, json, os, shutil, socket, subprocess, sys, tempfile, urllib.request, zipfile
+from pathlib import Path
+import updates as u
+HERE=Path(__file__).resolve().parent
+CURRENT=json.loads((HERE/"version.json").read_text())["version"]
+NEXT="5.5.1" if CURRENT=="5.5.0" else ".".join(CURRENT.split(".")[:2]+[str(int(CURRENT.split(".")[2])+1)])
+BAD=".".join(NEXT.split(".")[:2]+[str(int(NEXT.split(".")[2])+1)])
+def release(v,broken=False):
+    b=io.BytesIO()
+    with zipfile.ZipFile(b,"w",zipfile.ZIP_DEFLATED) as z:
+        for n in sorted(u.FILES):
+            raw=(HERE/n).read_bytes()
+            if n in ("version.json","server.py","app.js","index.html"):
+                raw=raw.replace(CURRENT.encode(),v.encode())
+            if broken and n=="server.py": raw=b"raise RuntimeError('test startup failure')\n"+raw
+            z.writestr(n,raw)
+    return b.getvalue()
+def reject(fn):
+    try: fn()
+    except (ValueError,zipfile.BadZipFile): return
+    raise AssertionError("Invalid package accepted")
+def key():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    k=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+    return k,{"repository":"owner/TaskManager","n":format(k.public_key().public_numbers().n,"x"),"e":65537}
+def sign(k,raw):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+    return k.sign(raw,padding.PKCS1v15(),hashes.SHA256())
+def mock_download(raw,sig,version):
+    def download(url,limit):
+        if url.endswith("/releases/latest"):
+            return u.jsonbytes({"tag_name":"v"+version,"draft":False,"prerelease":False,"assets":[{"name":"release.zip"},{"name":"release.zip.sig"}]})
+        if url.endswith("/release.zip"): return raw
+        if url.endswith("/release.zip.sig"): return sig
+        raise AssertionError(url)
+    return download
+def unit():
+    with tempfile.TemporaryDirectory() as d:
+        p=Path(d); k,t=key();u.atomic(p/"release-trust.json",u.jsonbytes(t))
+        raw=release(NEXT); sig=sign(k,raw)
+        assert u.inspect_release(raw)==NEXT
+        u.verify_signature(raw,sig,t)
+        reject(lambda:u.verify_signature(raw+b"x",sig,t))
+        reject(lambda:u.verify_signature(raw,sig[:-1],t))
+        _,wrong=key();reject(lambda:u.verify_signature(raw,sig,wrong))
+        original=u.download
+        try:
+            u.download=mock_download(raw,sig,NEXT)
+            assert u.newest(p,CURRENT)==(NEXT,raw)
+            assert u.newest(p,NEXT) is None
+            u.download=mock_download(raw,sig,BAD)
+            reject(lambda:u.newest(p,CURRENT))
+            u.download=mock_download(raw,b"x"*len(sig),NEXT)
+            reject(lambda:u.newest(p,CURRENT))
+        finally:u.download=original
+        bad=io.BytesIO()
+        with zipfile.ZipFile(bad,"w") as z:z.writestr("../escape.py","bad")
+        reject(lambda:u.stage(p,bad.getvalue()))
+        dest=u.stage(p,raw);assert u.stage(p,raw)==dest
+        (dest/"app.js").write_text("corrupt");reject(lambda:u.stage(p,raw))
+        assert u.config(p)["automatic"];u.save_config(p,False);assert not u.config(p)["automatic"]
+    print("PASS: RSA signature, tampering, wrong key, mock GitHub, downgrade, safe staging, opt-out")
+def live():
+    with socket.socket() as sock:
+        if sock.connect_ex(("127.0.0.1",8765))==0:raise RuntimeError("Port 8765 in use")
+    with tempfile.TemporaryDirectory() as d:
+        p=Path(d);r=p/"install";r.mkdir();data=p/"data"
+        for f in ("controller.pyw","updates.py"):shutil.copy2(HERE/f,r/f)
+        k,t=key();u.atomic(r/"release-trust.json",u.jsonbytes(t))
+        a=p/"release.zip";a.write_bytes(release(CURRENT))
+        env=os.environ.copy();env["TASK_MANAGER_DATA"]=str(data);env["BROWSER"]="/bin/false"
+        # Inject ONLY a test replacement for the network transport into the isolated controller.
+        with (r/"updates.py").open("a",encoding="utf-8") as f:
+            f.write("\ndef download(url,limit):\n    p=Path(__file__).resolve().parent/'mock'\n    return (p/('latest.json' if url.endswith('/releases/latest') else url.rsplit('/',1)[-1])).read_bytes()\n")
+        def mock(v,broken=False):
+            m=r/"mock";m.mkdir(exist_ok=True);raw=release(v,broken)
+            (m/"release.zip").write_bytes(raw);(m/"release.zip.sig").write_bytes(sign(k,raw))
+            (m/"latest.json").write_bytes(u.jsonbytes({"tag_name":"v"+v,"draft":False,"prerelease":False,"assets":[{"name":"release.zip"},{"name":"release.zip.sig"}]}))
+        def run(*args,ok=True):
+            x=subprocess.run([sys.executable,str(r/"controller.pyw"),*args],env=env,timeout=70,capture_output=True)
+            if ok and x.returncode:raise AssertionError((r/"controller.log").read_text())
+            if not ok:assert x.returncode
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        def get(path):
+            with opener.open("http://127.0.0.1:8765"+path,timeout=10) as x:return json.load(x)
+        def post(path,body,v):
+            req=urllib.request.Request("http://127.0.0.1:8765"+path,data=json.dumps(body).encode(),headers={"Content-Type":"application/json","X-TaskManager-Version":v})
+            with opener.open(req,timeout=10) as x:return json.load(x)
+        try:
+            u.save_config(r,False)
+            run("--install",str(a))
+            s=get("/api/state");assert s["version"]==CURRENT
+            post("/api/action",dict(action="task_add",title="keep-me",category_id=s["categories"][0]["id"],planned=s["today"],priority="normal",notes="",deadline=None,reminder_at=None,view_day=s["today"],sync_revision=0),CURRENT)
+            mock(NEXT);run("--check","--manual")
+            assert get("/api/version")["version"]==NEXT
+            assert any(t["title"]=="keep-me" for t in get("/api/state")["tasks"])
+            assert list((data/"backups").glob("before-software-update-*.sqlite3"))
+            run("--install",str(a),ok=False)
+            mock(BAD,True);run("--check","--manual",ok=False)
+            assert get("/api/version")["version"]==NEXT
+            assert any(t["title"]=="keep-me" for t in get("/api/state")["tasks"])
+            assert u.read_json(r/"current.json")["version"]==NEXT
+            assert u.read_json(r/"failed-update.json")["version"]==BAD
+            print("PASS: live local install, mocked GitHub update, preservation, backup, downgrade, rollback")
+        finally:
+            try:run("--stop")
+            except Exception:pass
+if __name__=="__main__":
+    unit()
+    if "--live" in sys.argv:live()
