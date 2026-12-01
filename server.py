@@ -47,6 +47,19 @@ CREATE TABLE IF NOT EXISTS reminder_delivered(token TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS task_day ON tasks(planned,category_id,pos);
 CREATE INDEX IF NOT EXISTS daily_day ON daily(day,category_pos,pos);
 """
+def safe_log(*parts, flush=False):
+    """Logging must not break task or sync operations on legacy consoles."""
+    stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        message = " ".join(str(part) for part in parts)
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        message = message.encode(encoding, errors="backslashreplace").decode(encoding)
+        print(message, file=stream, flush=flush)
+    except (OSError, ValueError, UnicodeError):
+        pass
+
 def now(): return dt.datetime.now().replace(microsecond=0)
 def today(): return dt.date.today().isoformat()
 def stamp(): return now().isoformat()
@@ -253,7 +266,7 @@ def snooze_reminder(task_id,token,when):
                   (when.isoformat(timespec="seconds"),uuid.uuid4().hex,task_id))
         sync_capture(c); c.commit()
         try: daily_backup(force=True)
-        except Exception as e: print("Reminder backup error:",repr(e))
+        except Exception as e: safe_log("Reminder backup error:",repr(e))
 
 def save_sounds(c,p):
     for k,v in p.get("sounds",{}).items():
@@ -483,7 +496,7 @@ def sync_once():
                 sync.put(c,"last",stamp()); sync.put(c,"error","")
         except Exception as e:
             with LOCK,contextlib.closing(connect()) as c, c: sync.put(c,"error",str(e))
-            print("Sync:",repr(e),flush=True)
+            safe_log("Sync:",repr(e),flush=True)
 def sync_request(p):
     op=p.get("op")
     if op=="browse":
@@ -533,7 +546,7 @@ def sync_worker():
                 continue
             if STOP_EVENT.is_set(): break
             if enabled and interval: sync_once()
-    except Exception as e: print("Sync worker:",repr(e),flush=True)
+    except Exception as e: safe_log("Sync worker:",repr(e),flush=True)
 
 
 def install_root():
@@ -565,7 +578,7 @@ def update_worker():
         try:
             root=install_root()
             if updates.config(root).get("automatic"): launch_update_check()
-        except Exception as e: print("Update worker:",repr(e),flush=True)
+        except Exception as e: safe_log("Update worker:",repr(e),flush=True)
         if STOP_EVENT.wait(3600): return
 
 
@@ -602,7 +615,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error":"Not found"},404)
         except (ValueError,TypeError) as e: return self.reply({"error":str(e)},400)
         except Exception as e:
-            print("GET error:",repr(e)); return self.reply({"error":"שגיאה בשרת. הנתונים לא נמחקו."},500)
+            safe_log("GET error:",repr(e)); return self.reply({"error":"שגיאה בשרת. הנתונים לא נמחקו."},500)
     def do_POST(self):
         if not self.local() or self.headers.get("Origin") not in (None,f"http://{self.headers.get('Host')}") or self.headers.get_content_type()!="application/json":
             return self.reply({"error":"Forbidden"},403)
@@ -630,12 +643,12 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("BEGIN IMMEDIATE"); dispatch(c,p); sync_capture(c); result=read_state(c,operating_day(c) if p.get("action")=="extended_day" else p.get("view_day") or operating_day(c)); result["undo_id"]=(c.execute("SELECT MAX(id) FROM undo_log").fetchone()[0]); c.commit()
                 try: daily_backup(force=True)
                 except Exception as e:
-                    print("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
+                    safe_log("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
             return self.reply(result)
         except HistoryResetRequired as e: return self.reply({"error":str(e),"code":"history_reset_required"},409)
         except (ValueError,TypeError,KeyError,sqlite3.IntegrityError) as e: return self.reply({"error":str(e)},400)
         except Exception as e:
-            print("POST error:",repr(e)); return self.reply({"error":"שגיאה בשרת; הפעולה לא אושרה."},500)
+            safe_log("POST error:",repr(e)); return self.reply({"error":"שגיאה בשרת; הפעולה לא אושרה."},500)
     def log_message(self,*args): pass
 
 def main():
@@ -653,7 +666,7 @@ def main():
             raise RuntimeError("יש לסגור את התוכנה לפני שחזור גיבוי") from e
         try: restore(args.restore)
         finally: guard.server_close()
-        print("Restore complete")
+        safe_log("Restore complete")
         return
     STOP_EVENT.clear()
     # Reserve the port before accessing the database, so another copy cannot migrate it.
@@ -665,7 +678,7 @@ def main():
         with LOCK,contextlib.closing(connect()) as c:
             c.execute("BEGIN IMMEDIATE"); rollover(c); sync_capture(c); c.commit(); daily_backup()
         url=f"http://127.0.0.1:{args.port}/?v={VERSION}"
-        print(f"Task Manager {VERSION}: {url} | Data: {DB}",flush=True)
+        safe_log(f"Task Manager {VERSION}: {url} | Data: {DB}",flush=True)
         worker=threading.Thread(target=srv.serve_forever,daemon=True)
         worker.start()
         sync_thread=threading.Thread(target=sync_worker,daemon=True); sync_thread.start()
@@ -678,7 +691,7 @@ def main():
                 run_desktop(sys.modules[__name__])
             except Exception as e:
                 globals()["REMINDER_STATUS"]="תזכורות שולחניות אינן זמינות: "+str(e)
-                print("Desktop reminders unavailable:",repr(e),flush=True)
+                safe_log("Desktop reminders unavailable:",repr(e),flush=True)
                 STOP_EVENT.wait()
         else:
             globals()["REMINDER_STATUS"]="תזכורות שולחניות כבויות במצב בדיקה"
