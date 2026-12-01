@@ -77,25 +77,68 @@ jobs:
       - name: Smoke test Windows installer
         if: steps.version.outputs.publish == 'true'
         shell: pwsh
+        timeout-minutes: 7
         run: |
           $env:TASK_MANAGER_NO_UI = '1'
           $env:TASK_MANAGER_DATA = Join-Path $env:RUNNER_TEMP 'tm-smoke-data'
           $installRoot = Join-Path $env:LOCALAPPDATA 'TaskManager'
+          $setupLog = Join-Path $env:RUNNER_TEMP 'tm-setup.log'
+          $logFiles = @($setupLog, (Join-Path $installRoot 'install.log'), (Join-Path $installRoot 'controller.log'), (Join-Path $env:TASK_MANAGER_DATA 'server.log'))
+          function Show-InstallLogs([int]$Lines) {
+            foreach ($file in $logFiles) {
+              if (Test-Path -LiteralPath $file) {
+                Write-Host "--- $file ---"
+                try { Get-Content -LiteralPath $file -Tail $Lines -ErrorAction Stop }
+                catch { Write-Warning "Log currently unavailable: $($_.Exception.Message)" }
+              }
+            }
+          }
+          $proc = $null
           try {
-            $proc = Start-Process -FilePath (Resolve-Path dist/TaskManager-Setup.exe).Path -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=""' -Wait -PassThru
+            Write-Host 'Starting Windows installer'
+            # Start-Process -Wait waits for the process tree. The installed server
+            # intentionally stays alive, so wait for the setup process alone.
+            $proc = Start-Process -FilePath (Resolve-Path dist/TaskManager-Setup.exe).Path -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/TASKS=""',('/LOG="' + $setupLog + '"')) -PassThru
+            $deadline = [DateTime]::UtcNow.AddMinutes(4)
+            while (-not $proc.WaitForExit(10000)) {
+              Write-Host "Setup process $($proc.Id) is still running."
+              Show-InstallLogs 8
+              if ([DateTime]::UtcNow -ge $deadline) {
+                throw 'Windows setup did not exit within the allowed time.'
+              }
+            }
+            Write-Host "Installer exited with code $($proc.ExitCode)"
             if ($proc.ExitCode -ne 0) { throw "Installer exit $($proc.ExitCode)" }
-            $state = Invoke-RestMethod 'http://127.0.0.1:8765/api/state' -TimeoutSec 15
-            if ($state.version -ne $env:TM_VERSION) { throw 'Installed version mismatch' }
+            Write-Host 'Checking installed HTTP server and database'
+            $state = $null
+            for ($i=0; $i -lt 15; $i++) {
+              try {
+                $state = Invoke-RestMethod 'http://127.0.0.1:8765/api/state' -TimeoutSec 2
+                if ($state.version -eq $env:TM_VERSION) { break }
+              } catch { Write-Host "Server not ready: $($_.Exception.Message)" }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $state -or $state.version -ne $env:TM_VERSION) { throw 'Installed server unavailable or version mismatch' }
             if (-not (Test-Path (Join-Path $env:TASK_MANAGER_DATA 'tasks.sqlite3'))) { throw 'Database missing' }
             if (-not (Test-Path (Join-Path $installRoot 'runtime/pythonw.exe'))) { throw 'Private runtime missing' }
+            Write-Host 'Windows installer smoke test passed'
           } finally {
-            $path = Join-Path $installRoot 'runtime/pythonw.exe'
-            if (Test-Path $path) {
-              $controller = Join-Path $installRoot 'controller.pyw'
-              Start-Process -FilePath $path -ArgumentList ('"' + $controller + '"'),'--stop' -Wait
+            Show-InstallLogs 60
+            if ($null -ne $proc -and -not $proc.HasExited) {
+              # Clean up only the setup process tree created by this test.
+              try { & taskkill.exe /PID $proc.Id /T /F | Out-Host }
+              catch { Write-Warning "Setup cleanup failed: $($_.Exception.Message)" }
             }
-            foreach ($file in @((Join-Path $installRoot 'install.log'),(Join-Path $installRoot 'controller.log'),(Join-Path $env:TASK_MANAGER_DATA 'server.log'))) {
-              if (Test-Path $file) { Get-Content $file -Tail 40 }
+            $path = Join-Path $installRoot 'runtime/pythonw.exe'
+            $controller = Join-Path $installRoot 'controller.pyw'
+            if ((Test-Path $path) -and (Test-Path $controller)) {
+              try {
+                $stop = Start-Process -FilePath $path -ArgumentList @(('"' + $controller + '"'),'--stop') -PassThru
+                if (-not $stop.WaitForExit(30000)) {
+                  $stop.Kill()
+                  Write-Warning 'Server cleanup timed out.'
+                } elseif ($stop.ExitCode -ne 0) { Write-Warning "Server cleanup exit $($stop.ExitCode)" }
+              } catch { Write-Warning "Server cleanup failed: $($_.Exception.Message)" }
             }
           }
       - name: Publish release
