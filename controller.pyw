@@ -74,12 +74,13 @@ def backup():
             if dst.execute("PRAGMA integrity_check").fetchone()[0]!="ok": raise RuntimeError("Backup failed integrity check")
     except Exception:
         target.unlink(missing_ok=True); raise
-def start(v):
+def start(v,skip_update=False):
     if not v: raise RuntimeError("לא נמצאה גרסה מותקנת")
     if running()==v: return
     if port_busy(): raise RuntimeError("הכתובת תפוסה")
     dest=ROOT/"versions"/v
     env=os.environ.copy(); env["TASK_MANAGER_INSTALL_ROOT"]=str(ROOT); env["TASK_MANAGER_DATA"]=str(DATA)
+    if skip_update: env["TASK_MANAGER_SKIP_STARTUP_UPDATE"]="1"
     DATA.mkdir(parents=True,exist_ok=True)
     with (DATA/"server.log").open("ab") as log:
         proc=subprocess.Popen([sys.executable,str(dest/"server.py"),"--no-browser"],cwd=dest,env=env,
@@ -116,12 +117,12 @@ def activate(raw,automatic=False):
     if live: stop(live)
     try:
         backup()
-        start(v)
+        start(v,skip_update=automatic)
         point(v)
     except Exception:
         try:
             if running()==v: stop(v)
-            if old and old!=v: start(old)
+            if old and old!=v: start(old,skip_update=True)
         except Exception: traceback.print_exc()
         raise
     return v
@@ -132,28 +133,33 @@ def run(args):
         if args.install:
             raw=Path(args.install).read_bytes()
             v=activate(raw)
+            updates.set_status(ROOT,"הותקנה גרסה "+v+" בהצלחה.","success")
             if os.environ.get("TASK_MANAGER_INSTALLER_HOST")!="1":
                 open_ui()
                 notify("גרסה "+v+" הותקנה בהצלחה.")
         elif args.check:
             c=updates.config(ROOT)
-            if not args.manual and not c.get("automatic"): return
+            if not args.manual and not c.get("automatic"):
+                updates.set_status(ROOT,"בדיקת עדכונים אוטומטית כבויה","idle"); return
             v=current()
-            if not v or running()!=v: return
+            if not v or running()!=v: raise RuntimeError("לא ניתן לבדוק עדכונים: השרת אינו זמין")
+            updates.set_status(ROOT,"בודק ומוריד עדכונים מ-GitHub…","checking")
             item=updates.newest(ROOT,v)
             if not item:
-                updates.set_status(ROOT,"לא נמצא עדכון חדש ב-GitHub"); return
+                updates.set_status(ROOT,"מותקנת הגרסה העדכנית ביותר.","current"); return
             new,raw=item
             import hashlib
             digest=hashlib.sha256(raw).hexdigest()
             failed=updates.read_json(ROOT/"failed-update.json",{}) or {}
-            if not args.manual and failed.get("sha256")==digest: return
+            if not args.manual and failed.get("sha256")==digest:
+                updates.set_status(ROOT,"עדכון זה נכשל בעבר. ניתן לנסות שוב ידנית.","error"); return
+            updates.set_status(ROOT,"מתקין גרסה "+new+"…","installing")
             try: activate(raw,automatic=True)
             except Exception:
                 updates.atomic(ROOT/"failed-update.json",updates.jsonbytes({"version":new,"sha256":digest}))
                 raise
             (ROOT/"failed-update.json").unlink(missing_ok=True)
-            updates.set_status(ROOT,"הותקנה גרסה "+new)
+            updates.set_status(ROOT,"הותקנה גרסה "+new+" בהצלחה.","success")
         elif args.stop:
             v=running()
             if v: stop(v)
@@ -174,7 +180,12 @@ if __name__=="__main__":
         try: run(a)
         except Exception as e:
             traceback.print_exc()
-            try: updates.set_status(ROOT,str(e))
-            except Exception: pass
+            if a.check:
+                try:
+                    import ssl
+                    cause=getattr(e,"reason",e)
+                    msg=("אימות תעודת האבטחה של החיבור ל-GitHub נכשל. העדכון לא הותקן. פרטים ביומן controller.log." if isinstance(cause,ssl.SSLCertVerificationError) else "בדיקת העדכונים נכשלה: "+str(e))
+                    updates.set_status(ROOT,msg,"error")
+                except Exception: pass
             if not a.check and not a.background and os.environ.get("TASK_MANAGER_INSTALLER_HOST")!="1": notify("הפעולה נכשלה:\n"+str(e)+"\n\n"+str(ROOT/"controller.log"))
             sys.exit(1)

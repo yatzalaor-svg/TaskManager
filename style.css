@@ -183,3 +183,13 @@ main{max-width:1440px;padding:12px 14px}
 .sync-option p{margin:4px 0;white-space:pre-wrap}
 
 .sync-path-row{display:flex;align-items:center;gap:6px}.sync-path-row input{flex:1;min-width:0}
+
+/* Update status feedback */
+#updateProgress[hidden],#updateReload[hidden]{display:none}
+#updateProgress{display:flex;align-items:center;gap:9px;color:#145c50;margin:12px 0}
+.update-spinner{display:inline-block;flex:none;width:18px;height:18px;border:2px solid #d1e6df;border-top-color:#145c50;border-radius:50%;animation:tm-update-spin .8s linear infinite}
+@keyframes tm-update-spin{to{transform:rotate(360deg)}}
+#updateDetails{overflow-wrap:anywhere;line-height:1.5}
+#updateDetails.update-error{color:#a12626}
+#updateDetails.update-success{color:#176655}
+@media(prefers-reduced-motion:reduce){.update-spinner{animation-duration:2s}}

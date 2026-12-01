@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="5.6.0";
+const VERSION="5.6.1";
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
 const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){b.title=title;b.setAttribute("aria-label",title)}return b};
@@ -367,18 +367,71 @@ $("syncForm").onsubmit=e=>{
  syncCall({op:"configure",enabled,path:$("syncPath").value.trim(),interval:Number($("syncInterval").value),startup:$("syncStartup").checked,mode:"auto",allow_create:!!first},true);
 };
 
-let updateState=null;
+let updateState=null, updatePoll=null, updateInFlight=false, updateStarted=0, updateNewVersion=false;
+function updateActive(x){return x?.phase==="checking"||x?.phase==="installing"}
 function showUpdate(x,fill=false){
  updateState=x;
  if(fill)$("updateAuto").checked=x.automatic;
+ const active=updateActive(x);
+ $("updateProgress").hidden=!active;
+ $("updateProgressText").textContent=x.phase==="installing"?"מתקין את העדכון…":"בודק עדכונים ב-GitHub…";
  $("updateDetails").textContent=x.message+(x.last?" · "+fmtTime(x.last):"");
+ $("updateDetails").className=x.phase==="error"?"update-error":(["success","current"].includes(x.phase)?"update-success":"");
+ $("updateCheck").disabled=active||updateNewVersion;
+ $("updatesForm").querySelector('button[type="submit"]').disabled=active||updateNewVersion;
+ $("updateReload").hidden=!updateNewVersion||active;
+}
+function scheduleUpdatePoll(){
+ clearTimeout(updatePoll); updatePoll=setTimeout(pollUpdate,1000);
+}
+async function pollUpdate(){
+ if(updateInFlight){scheduleUpdatePoll();return}
+ updateInFlight=true;
+ try{
+  const r=await fetch("/api/version",{cache:"no-store"});
+  if(!r.ok)throw new Error("server unavailable");
+  const v=await r.json();
+  if(v.application!=="TaskManager")throw new Error("server unavailable");
+  updateNewVersion=v.version!==VERSION;
+  const sr=await fetch("/api/update",{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json","X-TaskManager-Version":v.version},body:JSON.stringify({op:"status"})});
+  if(!sr.ok)throw new Error("status unavailable");
+  const x=await sr.json();
+  $("updateVersion").textContent=v.version;
+  showUpdate(x);
+  if(updateActive(x)){scheduleUpdatePoll();return}
+  if(updateNewVersion){
+   // Do not reload over another open form containing unsaved edits.
+   if(!Array.from(document.querySelectorAll("dialog[open]")).some(d=>d.id!=="updatesDialog")){
+    try{sessionStorage.setItem("tm-update-result",x.message)}catch{}
+    location.replace(location.origin+"/"); return
+   }
+  }
+  if(!$("updatesDialog").open)toast(x.message);
+  updateStarted=0;
+ }catch(e){
+  if(Date.now()-updateStarted<360000){
+   $("updateProgress").hidden=false;
+   $("updateProgressText").textContent="ממתין לתשובה ממנגנון העדכונים…";
+   scheduleUpdatePoll();
+  }else{
+   showUpdate({phase:"error",message:"לא התקבלה תשובה ממנגנון העדכונים. אפשר לבדוק שוב.",last:""});
+   updateStarted=0;
+  }
+ }finally{updateInFlight=false}
 }
 async function updateCall(p,fill=false){
- const controls=$("updatesDialog").querySelectorAll("button");
- controls.forEach(b=>b.disabled=true);
- try{showUpdate(await request("/api/update",p),fill)}
- catch(e){$("updateDetails").textContent=e.message}
- finally{controls.forEach(b=>b.disabled=false)}
+ if(updateInFlight)return;
+ updateInFlight=true;
+ try{
+  if(p.op==="check"){
+   updateStarted=Date.now();
+   showUpdate({phase:"checking",message:"בודק עדכונים…",last:""});
+  }
+  const x=await request("/api/update",p);
+  showUpdate(x,fill);
+  if(updateActive(x)){if(!updateStarted)updateStarted=Date.now();scheduleUpdatePoll()}
+ }catch(e){showUpdate({phase:"error",message:e.message,last:""});updateStarted=0}
+ finally{updateInFlight=false}
 }
 $("openUpdates").onclick=()=>{
  $("updateVersion").textContent=VERSION;
@@ -386,5 +439,9 @@ $("openUpdates").onclick=()=>{
 };
 $("updatesForm").onsubmit=e=>{e.preventDefault();updateCall({op:"configure",automatic:$("updateAuto").checked},true)};
 $("updateCheck").onclick=()=>updateCall({op:"check"});
-$("updateRefresh").onclick=()=>updateCall({op:"status"});
+$("updateReload").onclick=()=>{
+ if(Array.from(document.querySelectorAll("dialog[open]")).some(d=>d.id!=="updatesDialog")&&!confirm("טעינת הגרסה החדשה תסגור חלוניות פתוחות. להמשיך?"))return;
+ location.replace(location.origin+"/");
+};
 load();
+try{const msg=sessionStorage.getItem("tm-update-result");if(msg){sessionStorage.removeItem("tm-update-result");toast(msg)}}catch{}

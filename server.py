@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.6.0"
+VERSION = "5.6.1"
 import sync_engine as sync
 import updates
 import subprocess
@@ -28,6 +28,7 @@ SYNC_WAKE = threading.Event()
 SYNC_RUN = threading.Lock()
 STOP_EVENT = threading.Event()
 UPDATE_LOCK = threading.Lock()
+UPDATE_PROCESS = None
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("TASK_MANAGER_DATA", str(Path.home() / "TaskManagerData"))).expanduser().resolve()
@@ -573,30 +574,53 @@ def install_root():
     if not (root/"controller.pyw").is_file(): raise ValueError("מנגנון ההתקנה אינו זמין")
     return root
 def launch_update_check(manual=False):
+    global UPDATE_PROCESS
     root=install_root()
     with UPDATE_LOCK:
-        subprocess.Popen([sys.executable,str(root/"controller.pyw"),"--check"]+(["--manual"] if manual else []),
-                         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                         creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        if UPDATE_PROCESS is not None and UPDATE_PROCESS.poll() is None:
+            return
+        updates.set_status(root,"בודק עדכונים ב-GitHub…","checking")
+        try:
+            UPDATE_PROCESS=subprocess.Popen([sys.executable,str(root/"controller.pyw"),"--check"]+(["--manual"] if manual else []),
+                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        except Exception:
+            updates.set_status(root,"לא ניתן להפעיל את מנגנון העדכון. ראה server.log.","error")
+            raise
+def update_status(root):
+    with UPDATE_LOCK:
+        st=updates.status(root)
+        if st["phase"] in ("checking","installing"):
+            if UPDATE_PROCESS is not None and UPDATE_PROCESS.poll() is not None:
+                st=updates.status(root)
+                if st["phase"] in ("checking","installing"):
+                    updates.set_status(root,"בדיקת העדכון הופסקה. ניתן לנסות שוב.","error")
+                    st=updates.status(root)
+            elif UPDATE_PROCESS is None and st["last"]:
+                # During an update the new server has no child handle yet.
+                # A stale status after a crash must not leave the UI spinning forever.
+                try:
+                    if (dt.datetime.now()-dt.datetime.fromisoformat(st["last"])).total_seconds()>600:
+                        updates.set_status(root,"בדיקת העדכון לא הסתיימה. ניתן לנסות שוב.","error")
+                        st=updates.status(root)
+                except ValueError: pass
+        return st
 def update_request(p):
     root=install_root(); op=p.get("op")
-    if op=="status": return updates.status(root)
+    if op=="status": return update_status(root)
     if op=="configure":
         updates.save_config(root,p.get("automatic") is True)
-        return updates.status(root)
+        return update_status(root)
     if op=="check":
-        updates.set_status(root,"בודק עדכונים ב-GitHub…")
         launch_update_check(True)
-        return updates.status(root)
+        return update_status(root)
     raise ValueError("פעולה לא מוכרת")
 def update_worker():
-    if STOP_EVENT.wait(15): return
-    while not STOP_EVENT.is_set():
-        try:
-            root=install_root()
-            if updates.config(root).get("automatic"): launch_update_check()
-        except Exception as e: safe_log("Update worker:",repr(e),flush=True)
-        if STOP_EVENT.wait(3600): return
+    if os.environ.get("TASK_MANAGER_SKIP_STARTUP_UPDATE")=="1" or STOP_EVENT.wait(15): return
+    try:
+        root=install_root()
+        if updates.config(root).get("automatic"): launch_update_check()
+    except Exception as e: safe_log("Update worker:",repr(e),flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):

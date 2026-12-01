@@ -36,6 +36,67 @@ def mock_download(raw,sig,version):
         if url.endswith("/release.zip.sig"): return sig
         raise AssertionError(url)
     return download
+def tls_compatibility():
+    import ssl, urllib.error
+    from unittest.mock import patch
+    def run(message,should_retry):
+        contexts=[]
+        def make_context():
+            c=original()
+            c.verify_flags |= ssl.VERIFY_X509_STRICT
+            return c
+        def build(*handlers):
+            ctx=next(h._context for h in handlers if isinstance(h,urllib.request.HTTPSHandler))
+            contexts.append(ctx)
+            class Fake:
+                def open(self,req,timeout):
+                    if len(contexts)==1:
+                        err=ssl.SSLCertVerificationError(1,message)
+                        err.verify_message=message
+                        raise urllib.error.URLError(err)
+                    return io.BytesIO(b"verified")
+            return Fake()
+        with patch("ssl.create_default_context",side_effect=make_context),patch("urllib.request.build_opener",side_effect=build):
+            if should_retry:
+                assert u.download("https://api.github.com/test",100)==b"verified"
+                assert len(contexts)==2
+                assert not contexts[1].verify_flags & ssl.VERIFY_X509_STRICT
+            else:
+                try:u.download("https://api.github.com/test",100)
+                except urllib.error.URLError:pass
+                else:raise AssertionError("Untrusted certificate accepted")
+                assert len(contexts)==1
+            assert all(c.verify_mode==ssl.CERT_REQUIRED and c.check_hostname for c in contexts)
+    original=ssl.create_default_context
+    run("Missing Authority Key Identifier",True)
+    run("certificate has expired",False)
+    run("self-signed certificate",False)
+    run("Hostname mismatch",False)
+    with tempfile.TemporaryDirectory() as d:
+        for phase in ("checking","installing","success","current","error"):
+            u.set_status(d,phase,phase)
+            assert u.status(d)["phase"]==phase
+    print("PASS: targeted TLS compatibility, mandatory trust/hostname checks, update status phases")
+def startup_schedule():
+    import server
+    from unittest.mock import patch, Mock
+    with patch.dict(os.environ,{"TASK_MANAGER_SKIP_STARTUP_UPDATE":"0"}), \
+         patch.object(server,"STOP_EVENT") as stop, \
+         patch.object(server,"install_root",return_value=Path(".")), \
+         patch.object(server,"launch_update_check") as launch, \
+         patch.object(u,"config",return_value={"automatic":True}):
+        stop.wait.return_value=False
+        server.update_worker()
+        stop.wait.assert_called_once_with(15)
+        launch.assert_called_once_with()
+        launch.reset_mock()
+        with patch.dict(os.environ,{"TASK_MANAGER_SKIP_STARTUP_UPDATE":"1"}):
+            server.update_worker()
+        launch.assert_not_called()
+        with patch.object(u,"config",return_value={"automatic":False}):
+            server.update_worker()
+        launch.assert_not_called()
+    print("PASS: one startup check, no hourly check, opt-out, no restart loop")
 def unit():
     with tempfile.TemporaryDirectory() as d:
         p=Path(d); k,t=key();u.atomic(p/"release-trust.json",u.jsonbytes(t))
@@ -108,5 +169,7 @@ def live():
             try:run("--stop")
             except Exception:pass
 if __name__=="__main__":
+    tls_compatibility()
+    startup_schedule()
     unit()
     if "--live" in sys.argv:live()

@@ -1,4 +1,4 @@
-"""Authenticated folder-based software updates, protocol 1. Standard library."""
+"""Authenticated GitHub software updates, protocol 1. Standard library."""
 import base64, contextlib, hashlib, hmac, io, json, os, re, secrets, tempfile, uuid, zipfile
 from pathlib import Path
 
@@ -41,10 +41,10 @@ def status(root):
     try: repo=trust(root)["repository"]
     except ValueError: repo=""
     return {"automatic":config(root)["automatic"],"repository":repo,
-            "message":s.get("message","טרם נבדקו עדכונים" if repo else "התקן מחבילת GitHub כדי להגדיר מקור עדכונים"),"last":s.get("last","")}
-def set_status(root,msg):
+            "message":s.get("message","טרם נבדקו עדכונים" if repo else "התקן מחבילת GitHub כדי להגדיר מקור עדכונים"),"last":s.get("last",""),"phase":s.get("phase","idle")}
+def set_status(root,msg,phase="idle"):
     import datetime
-    atomic(Path(root)/"update-status.json",jsonbytes({"message":msg,"last":datetime.datetime.now().isoformat(timespec="seconds")}))
+    atomic(Path(root)/"update-status.json",jsonbytes({"message":msg,"phase":phase,"last":datetime.datetime.now().isoformat(timespec="seconds")}))
 def save_config(root,automatic):
     d={"automatic":bool(automatic)}
     atomic(Path(root)/"github-updates.json",jsonbytes(d));return d
@@ -75,17 +75,34 @@ def verify_signature(raw,sig,t):
     actual=pow(int.from_bytes(sig,"big"),e,n).to_bytes(k,"big")
     if not hmac.compare_digest(expected,actual): raise ValueError("חתימת העדכון אינה תקינה")
 def download(url,limit):
-    import urllib.request, urllib.parse
+    import urllib.request, urllib.parse, urllib.error, ssl
     class SafeRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self,req,fp,code,msg,headers,newurl):
             x=urllib.parse.urlsplit(newurl)
             if x.scheme!="https" or x.hostname not in ("github.com","api.github.com","release-assets.githubusercontent.com","objects.githubusercontent.com"):
                 raise ValueError("Untrusted redirect")
             return super().redirect_request(req,fp,code,msg,headers,newurl)
-    opener=urllib.request.build_opener(SafeRedirect())
-    req=urllib.request.Request(url,headers={"User-Agent":"TaskManager-updater","Accept":"application/vnd.github+json"})
-    with opener.open(req,timeout=25) as f:
-        raw=f.read(limit+1)
+    def fetch(context):
+        opener=urllib.request.build_opener(SafeRedirect(),urllib.request.HTTPSHandler(context=context))
+        req=urllib.request.Request(url,headers={"User-Agent":"TaskManager-updater","Accept":"application/vnd.github+json"})
+        with opener.open(req,timeout=25) as f:
+            return f.read(limit+1)
+    context=ssl.create_default_context()
+    try:
+        raw=fetch(context)
+    except (urllib.error.URLError,ssl.SSLCertVerificationError) as exc:
+        cause=exc.reason if isinstance(exc,urllib.error.URLError) else exc
+        # Python 3.13 enables strict X.509 checks. Some locally trusted legacy
+        # CA chains omit AKI. Retry only this error with normal PKIX checks;
+        # hostname, chain, expiry and trusted CA validation stay enabled.
+        strict=getattr(ssl,"VERIFY_X509_STRICT",0)
+        if (not isinstance(cause,ssl.SSLCertVerificationError)
+            or "missing authority key identifier" not in str(getattr(cause,"verify_message","")).lower()
+            or not context.verify_flags & strict):
+            raise
+        compatible=ssl.create_default_context()
+        compatible.verify_flags &= ~strict
+        raw=fetch(compatible)
     if len(raw)>limit: raise ValueError("Update too large")
     return raw
 def newest(root,current):

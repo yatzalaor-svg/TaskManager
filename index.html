@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="he" dir="rtl">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ניהול משימות | 5.6.0</title><link rel="stylesheet" href="/style.css?v=5.6.0"><script defer src="/app.js?v=5.6.0"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ניהול משימות | 5.6.1</title><link rel="stylesheet" href="/style.css?v=5.6.1"><script defer src="/app.js?v=5.6.1"></script></head>
 <body>
-<header class="top"><div><h1>ניהול משימות <span id="versionLabel" class="version-label">5.6.0</span> <button id="syncBadge" class="sync-badge" type="button" hidden title="מצב סנכרון"></button></h1><p id="todayLabel"></p></div><div id="dateBar" class="datebar"><div class="date-nav"><button id="prevDay" title="יום קודם">→</button><button id="dateChoose" class="date-choice"></button><button id="nextDay" title="יום הבא">←</button><button id="goToday">היום</button></div></div><div id="archiveHeader" hidden></div><nav aria-label="תפריט ראשי"><button id="workTab" class="active">משימות</button><button id="historyTab">יומן טיפול</button><button id="archiveTab">ארכיון</button><button id="extendDay" title="לחיצה: הארכת היום או סיום הארכה. Ctrl + לחיצה: בחירת יום">הארך יום</button><button id="settingsBtn">הגדרות וגיבוי</button></nav></header>
+<header class="top"><div><h1>ניהול משימות <span id="versionLabel" class="version-label">5.6.1</span> <button id="syncBadge" class="sync-badge" type="button" hidden title="מצב סנכרון"></button></h1><p id="todayLabel"></p></div><div id="dateBar" class="datebar"><div class="date-nav"><button id="prevDay" title="יום קודם">→</button><button id="dateChoose" class="date-choice"></button><button id="nextDay" title="יום הבא">←</button><button id="goToday">היום</button></div></div><div id="archiveHeader" hidden></div><nav aria-label="תפריט ראשי"><button id="workTab" class="active">משימות</button><button id="historyTab">יומן טיפול</button><button id="archiveTab">ארכיון</button><button id="extendDay" title="לחיצה: הארכת היום או סיום הארכה. Ctrl + לחיצה: בחירת יום">הארך יום</button><button id="settingsBtn">הגדרות וגיבוי</button></nav></header>
 <main>
 
 <div id="error" role="alert" hidden></div><noscript>יש להפעיל JavaScript כדי להשתמש בתוכנה.</noscript>
@@ -37,7 +37,7 @@
 <dialog id="updatesDialog"><form id="updatesForm"><h2>עדכוני תוכנה</h2>
 <p>גרסה מותקנת: <span id="updateVersion"></span></p>
 <p class="muted">עדכונים מאומתים מ-GitHub בלבד. נתוני המשימות אינם מועברים ל-GitHub.</p>
-<label class="sync-check"><input type="checkbox" id="updateAuto"> התקן עדכונים אוטומטית בעת הפעלה ואחת לשעה</label>
-<p id="updateDetails" role="status"></p><div class="dialog-actions"><button type="submit" class="primary">שמירת הגדרות</button><button type="button" id="updateCheck">בדוק עדכונים כעת</button><button type="button" id="updateRefresh">רענן מצב</button><button type="button" data-close="updatesDialog">סגירה</button></div></form></dialog>
+<label class="sync-check"><input type="checkbox" id="updateAuto"> בדוק והתקן עדכונים אוטומטית בעת הפעלת התוכנה</label>
+<div id="updateProgress" hidden role="status"><span class="update-spinner" aria-hidden="true"></span><span id="updateProgressText">בודק עדכונים…</span></div><p id="updateDetails" role="status" aria-live="polite"></p><div class="dialog-actions"><button type="submit" class="primary">שמירת הגדרות</button><button type="button" id="updateCheck">בדוק עדכונים כעת</button><button type="button" id="updateReload" hidden>טען את הגרסה החדשה</button><button type="button" data-close="updatesDialog">סגירה</button></div></form></dialog>
 <div id="toast" role="status" hidden></div>
 </body></html>
