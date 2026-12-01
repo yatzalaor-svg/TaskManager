@@ -68,4 +68,94 @@ def test():
         for n in ("a","b","c"):
             select(n);assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}];assert not q("PRAGMA foreign_key_check")
     print("PASS: bootstrap, concurrent inserts, conflicts, resolution, offline persistence, completion/undo, purge, disable/re-enable, delayed files, integrity.")
-if __name__=="__main__":test()
+
+def test_scheduled_treatment():
+    """ALT + treatment: no intermediate journal rows, safe undo and sync."""
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp); share=base/"shared"; share.mkdir()
+        d0=dt.date(2030,1,10)
+        clock=[d0]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
+        def day(n): return (d0+dt.timedelta(days=n)).isoformat()
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c:
+                return [dict(r) for r in c.execute(sql,args)]
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c)
+        def advance(n):
+            clock[0]=d0+dt.timedelta(days=n)
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c)
+        def add(title):
+            act("task_add",title=title,category_id=1,planned=api.today(),priority="high",notes="הערה",deadline=day(10)+"T18:00",reminder_at=day(9)+"T09:00")
+            return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
+        def journal(i):
+            return [(r["day"],r["status"]) for r in q("SELECT day,status FROM daily WHERE task_id=? ORDER BY day",(i,))]
+        def planned(i):
+            return q("SELECT planned FROM tasks WHERE id=?",(i,))[0]["planned"]
+        def sync_now():
+            x=api.sync_request({"op":"now"});assert not x["error"],x
+        def configure(create):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def reject(a,**kw):
+            try: act(a,**kw)
+            except ValueError: pass
+            else: raise AssertionError("Invalid scheduled treatment accepted")
+        try:
+            use("a")
+            i=add("postpone")
+            configure(True)
+            initial=q("SELECT * FROM tasks WHERE id=?",(i,))[0]
+            reject("treated_schedule",id=i,day=day(0),source_day=day(0))
+            reject("treated_schedule",id=i,day=day(3),source_day=day(-1))
+            assert journal(i)==[(day(0),"pending")] and planned(i)==day(0)
+            act("treated_schedule",id=i,day=day(3),source_day=day(0))
+            assert journal(i)==[(day(0),"treated")] and planned(i)==day(3)
+            now=q("SELECT * FROM tasks WHERE id=?",(i,))[0]
+            assert all(now[k]==initial[k] for k in ("notes","priority","deadline","reminder_at","reminder_token"))
+            act("undo")
+            assert journal(i)==[(day(0),"pending")] and planned(i)==day(0)
+            act("treated_schedule",id=i,day=day(3),source_day=day(0));sync_now()
+            use("b");configure(False)
+            assert journal(i)==[(day(0),"treated")] and planned(i)==day(3)
+            advance(1);assert journal(i)==[(day(0),"treated")]
+            advance(2);assert journal(i)==[(day(0),"treated")]
+            advance(3);assert journal(i)==[(day(0),"treated"),(day(3),"pending")]
+            advance(4);assert journal(i)==[(day(0),"treated"),(day(3),"pending"),(day(4),"pending")]
+            # Retrospective action after rollover: remove pending gap rows.
+            j=add("retro")
+            advance(6)
+            assert journal(j)==[(day(4),"pending"),(day(5),"pending"),(day(6),"pending")]
+            act("extended_day",day=day(4))
+            act("treated_schedule",id=j,day=day(8),source_day=day(4))
+            assert journal(j)==[(day(4),"treated")] and planned(j)==day(8)
+            act("undo")
+            assert journal(j)==[(day(4),"pending"),(day(5),"pending"),(day(6),"pending")] and planned(j)==day(6)
+            # Never erase genuine later treatment as a side effect of postponement.
+            act("extended_day",day=None)
+            act("treated",id=j)
+            act("extended_day",day=day(4))
+            reject("treated_schedule",id=j,day=day(8),source_day=day(4))
+            assert journal(j)[-1]==(day(6),"treated") and planned(j)==day(6)
+            act("extended_day",day=None)
+            # Existing CTRL and ordinary treatment remain unchanged.
+            k=add("ctrl")
+            act("treated",id=k);assert journal(k)==[(day(6),"treated")] and planned(k)==day(6)
+            act("untreated",id=k);assert journal(k)==[(day(6),"pending")]
+            act("treated_next",id=k);assert journal(k)==[(day(6),"treated")] and planned(k)==day(7)
+            assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
+            assert not q("PRAGMA foreign_key_check")
+        finally:
+            api.DATA,api.DB,api.today,api.now=original
+    print("PASS: scheduled treatment, validation, undo, sync, skipped days, retrospective safety, normal/Ctrl treatment.")
+
+if __name__=="__main__":
+    test()
+    test_scheduled_treatment()

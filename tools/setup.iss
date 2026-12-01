@@ -1,6 +1,6 @@
-#define AppVer GetEnv("TM_VERSION")
+﻿#define AppVer GetEnv("TM_VERSION")
 [Setup]
-AppName=Task Manager
+AppName=ניהול משימות
 AppVersion={#AppVer}
 DefaultDirName={localappdata}\TaskManager
 CreateAppDir=no
@@ -17,8 +17,13 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 WizardStyle=modern
+UsePreviousTasks=no
+ShowLanguageDialog=no
+[Languages]
+Name: hebrew; MessagesFile: "compiler:Default.isl,Hebrew.isl"
 [Tasks]
-Name: autostart; Description: "Start Task Manager automatically when signing in to Windows"; Flags: checkedonce
+Name: autostart; Description: "האם להפעיל את מנהל המשימות אוטומטית בכניסה ל-Windows (מומלץ)?"
+Name: desktopicon; Description: "האם ליצור קיצור דרך לשולחן העבודה (מומלץ)?"
 [Files]
 Source: "..\dist\release.zip"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\release.zip.sig"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
@@ -33,6 +38,14 @@ Source: "..\dist\python-3.13.11-amd64.exe"; DestDir: "{tmp}\tmsetup"; Flags: ign
 var
   InstallFailed: Boolean;
 
+function MessageBoxW(hWnd: HWND; lpText, lpCaption: String; uType: LongWord): Integer;
+  external 'MessageBoxW@user32.dll stdcall';
+
+procedure InitializeWizard;
+begin
+  WizardForm.SelectTasksLabel.Visible := False;
+end;
+
 function GetCustomSetupExitCode: Integer;
 begin
   if InstallFailed then
@@ -42,19 +55,25 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var ResultCode: Integer; StartupMode: String;
+var ResultCode: Integer; StartupMode, DesktopMode: String;
 begin
   if CurStep = ssPostInstall then begin
     if WizardIsTaskSelected('autostart') then StartupMode := 'Enable' else StartupMode := 'Disable';
+    if WizardIsTaskSelected('desktopicon') then DesktopMode := 'Enable' else DesktopMode := 'Disable';
     if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\tmsetup\install.ps1') + '" -StartupMode ' + StartupMode,
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\tmsetup\install.ps1') + '" -StartupMode ' + StartupMode + ' -DesktopMode ' + DesktopMode + ' -InstallerHost',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
       InstallFailed := True;
-      RaiseException('Could not launch the installer.');
+      RaiseException('לא ניתן להפעיל את מנגנון ההתקנה.');
     end;
     if ResultCode <> 0 then begin
       InstallFailed := True;
-      RaiseException('Installation failed. See install.log in LocalAppData\TaskManager.');
+      RaiseException('ההתקנה נכשלה. לפרטים עיין בקובץ היומן: ' + ExpandConstant('{localappdata}\TaskManager\install.log'));
     end;
+    if (GetEnv('TASK_MANAGER_NO_UI') <> '1') and (not WizardSilent) then
+      MessageBoxW(WizardForm.Handle, 'גרסה {#AppVer} הותקנה בהצלחה.', 'ניהול משימות', $001D0040);
+  end;
+  if (CurStep = ssDone) and (not InstallFailed) and (GetEnv('TASK_MANAGER_NO_UI') <> '1') and (not WizardSilent) then begin
+    ShellExec('open', 'http://127.0.0.1:8765/', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
   end;
 end;

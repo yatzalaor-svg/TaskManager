@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.5.0"
+VERSION = "5.6.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -363,7 +363,7 @@ def act(c,p):
         if not isinstance(ids,list) or sorted(ids)!=sorted(existing): raise ValueError("סדר משימות לא תקין; יש לרענן")
         c.execute("UPDATE tasks SET category_id=? WHERE id=?",(cat,r["id"]))
         c.executemany("UPDATE tasks SET pos=? WHERE id=?",[(i,x) for i,x in enumerate(ids)])
-    elif a in ("treated","treated_next","untreated","complete","task_delete"):
+    elif a in ("treated","treated_next","treated_schedule","untreated","complete","task_delete"):
         r=task(c,p.get("id"))
         target=pin or td
         event=action_stamp(c)
@@ -378,6 +378,23 @@ def act(c,p):
                 c.execute("UPDATE daily SET status='cancelled' WHERE day=? AND task_id=?",(target,r["id"]))
         elif a=="complete":
             set_completion(c,r,event)
+        elif a=="treated_schedule":
+            # A postponed task is still treated on its action day. Never create
+            # pending journal rows in the gap; retain the task's actual metadata.
+            if p.get("source_day")!=target:
+                raise ValueError("יום הטיפול השתנה. יש לבחור שוב את תאריך ההעברה.")
+            nxt=dayval(p.get("day"))
+            if nxt<=target or nxt<td:
+                raise ValueError("יש לבחור תאריך אחרי יום הטיפול שאינו לפני יום העבודה הפעיל.")
+            # In extended-day mode there can already be journal records from
+            # automatic rollover. Remove only pending records; never erase real
+            # intervening actions or silently overwrite a concurrent treatment.
+            if c.execute("SELECT 1 FROM daily WHERE task_id=? AND day>? AND day<? AND (status!='pending' OR event_at IS NOT NULL) LIMIT 1",(r["id"],target,nxt)).fetchone():
+                raise ValueError("קיימים רישומי טיפול בין התאריכים. לא ניתן לדלג עליהם בהעברה זו.")
+            c.execute("UPDATE daily SET status='treated',event_at=COALESCE(event_at,?) WHERE day=? AND task_id=?",(event,target,r["id"]))
+            c.execute("DELETE FROM daily WHERE task_id=? AND day>? AND day<?",(r["id"],target,nxt))
+            if nxt!=r["planned"]:
+                c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(nxt,next_pos(c,r["category_id"],nxt),r["id"]))
         elif a in ("treated","treated_next"):
             if a=="treated_next":
                 c.execute("UPDATE daily SET status='treated',event_at=COALESCE(event_at,?) WHERE day=? AND task_id=?",(event,target,r["id"]))

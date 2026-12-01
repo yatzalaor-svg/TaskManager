@@ -132,8 +132,9 @@ def run(args):
         if args.install:
             raw=Path(args.install).read_bytes()
             v=activate(raw)
-            open_ui()
-            notify("גרסה "+v+" הותקנה בהצלחה. הנתונים נשמרו בתיקייה הקיימת.")
+            if os.environ.get("TASK_MANAGER_INSTALLER_HOST")!="1":
+                open_ui()
+                notify("גרסה "+v+" הותקנה בהצלחה.")
         elif args.check:
             c=updates.config(ROOT)
             if not args.manual and not c.get("automatic"): return
@@ -175,5 +176,5 @@ if __name__=="__main__":
             traceback.print_exc()
             try: updates.set_status(ROOT,str(e))
             except Exception: pass
-            if not a.check and not a.background: notify("הפעולה נכשלה:\n"+str(e)+"\n\n"+str(ROOT/"controller.log"))
+            if not a.check and not a.background and os.environ.get("TASK_MANAGER_INSTALLER_HOST")!="1": notify("הפעולה נכשלה:\n"+str(e)+"\n\n"+str(ROOT/"controller.log"))
             sys.exit(1)

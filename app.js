@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="5.5.0";
+const VERSION="5.6.0";
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
 const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){b.title=title;b.setAttribute("aria-label",title)}return b};
@@ -85,6 +85,16 @@ function renderWork(c){if(!S.categories.length){c.append(el("div","empty","אי�
 const ca=add(el("div","category-actions"),up,down,btn("עריכה",()=>openCat(k),"small"),btn("הסרה",()=>{if(confirm("להסיר את הקטגוריה? קטגוריה עם משימות פעילות לא תוסר."))action("category_delete",{id:k.id})},"small"));
 add(head,handle("category",k.id),el("h2","",k.name),btn("+",()=>openEditor(null,k.id),"category-add","הוספת משימה בקטגוריה"),el("span","count",`${list.length} ${k.name}`),ca);box.append(head);
 const l=el("div","task-list");if(!list.length)l.append(el("div","empty","אין משימות בתאריך זה"));list.forEach((t,j)=>l.append(renderTask(t,j,list.length)));box.append(l);c.append(box)});}
+function treatTask(t,e){
+ if(e.altKey){
+  const source=S.extended_day||S.today, min=shift(source,1)>S.today?shift(source,1):S.today;
+  const defaultDay=shift(source,2)>min?shift(source,2):min;
+  const originView=viewDay;
+  openDate(defaultDay,d=>action("treated_schedule",{id:t.id,day:d,source_day:source},originView),min,null,"טופל היום — לאיזה יום להעביר?");
+  return;
+ }
+ action(e.ctrlKey?"treated_next":t.status==="treated"?"untreated":"treated",{id:t.id});
+}
 function renderTask(t,j,len){
  const row=el("div","task");row.dataset.task=t.id;
  const main=el("div","task-main"),meta=el("div","task-meta");
@@ -95,7 +105,7 @@ function renderTask(t,j,len){
  add(main,title,meta,notes);
  const ac=el("div","actions");
  if(viewDay===S.today){
-  add(ac,btn(t.status==="treated"?"ביטול טיפול":"טופל היום",e=>action(e.ctrlKey?"treated_next":t.status==="treated"?"untreated":"treated",{id:t.id}),"small treated","לחיצה רגילה: שינוי סטטוס טיפול. Ctrl + לחיצה: טופל והעבר למחר"),btn("✓ הושלם",()=>completeNow(t),"small complete"));
+  add(ac,btn(t.status==="treated"?"ביטול טיפול":"טופל היום",e=>treatTask(t,e),"small treated","לחיצה רגילה: שינוי סטטוס טיפול. Ctrl + לחיצה: טופל והעבר למחר. Alt + לחיצה: טופל והעבר לתאריך לבחירה"),btn("✓ הושלם",()=>completeNow(t),"small complete"));
  }
  let up=btn("↑",()=>moveTask(t,-1),"iconbtn","העלאת משימה"),down=btn("↓",()=>moveTask(t,1),"iconbtn","הורדת משימה");
  up.disabled=!canReorder()||j===0;down.disabled=!canReorder()||j===len-1;
@@ -240,7 +250,8 @@ function setDateSelection(d){
  $("dateNative").value=d;$("dateManual").value=manual(d);$("datePreview").textContent=d?fmt(d,true):"";$("dateError").textContent="";
  if(d)calendarCursor=d;showCalendar()
 }
-function openDate(value,callback,min=null,max=null){
+function openDate(value,callback,min=null,max=null,heading="בחירת תאריך"){
+  $("dateHeading").textContent=heading;
  dateCallback=callback;dateMin=min;dateMax=max;calendarCursor=value||S?.today||new Date().toISOString().slice(0,10);
  if(min&&calendarCursor<min)calendarCursor=min;if(max&&calendarCursor>max)calendarCursor=max;
  setDateSelection(value?calendarCursor:"");$("dateDialog").showModal();

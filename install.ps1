@@ -1,4 +1,6 @@
-param([ValidateSet('Enable','Disable','Keep')][string]$StartupMode = 'Keep')
+﻿param([ValidateSet('Enable','Disable','Keep')][string]$StartupMode = 'Keep',
+      [ValidateSet('Enable','Disable')][string]$DesktopMode = 'Enable',
+      [switch]$InstallerHost)
 $ErrorActionPreference = 'Stop'
 # The EXE launches Windows PowerShell 5.1, even when its parent is PowerShell 7.
 # Never inherit PS7 or user module search paths into this installer process.
@@ -8,14 +10,25 @@ $root = Join-Path $env:LOCALAPPDATA 'TaskManager'
 $source = $PSScriptRoot
 $log = Join-Path $root 'install.log'
 Add-Type -AssemblyName System.Windows.Forms
-function Message($text) { if ($env:TASK_MANAGER_NO_UI -eq '1') { Write-Host $text } else { [void][Windows.Forms.MessageBox]::Show($text,'Task Manager') } }
+function Message($text) {
+  Write-Host $text
+  if ($InstallerHost -or $env:TASK_MANAGER_NO_UI -eq '1') { return }
+  $owner = New-Object Windows.Forms.Form
+  try {
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    $owner.Opacity = 0
+    $owner.Show()
+    [void][Windows.Forms.MessageBox]::Show($owner,$text,'ניהול משימות')
+  } finally { $owner.Dispose() }
+}
 function Quote($s) { '"' + $s + '"' }
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
   Start-Transcript -Path $log -Append | Out-Null
   Write-Host ("PowerShell " + $PSVersionTable.PSVersion + "; module path: " + $env:PSModulePath)
   if (-not [Environment]::Is64BitOperatingSystem -or ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64')) {
-    throw 'This installer is intended for 64-bit Intel/AMD Windows.'
+    throw 'המתקין מיועד ל-Windows בגרסת 64 סיביות במעבדי Intel או AMD.'
   }
   $runtime = Join-Path $root 'runtime'
   $python = Join-Path $runtime 'python.exe'
@@ -40,7 +53,7 @@ try {
     $sig=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $installer
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
       Remove-Item -Force $installer
-      throw 'Python installer signature verification failed. Nothing was executed.'
+      throw 'אימות חתימת מתקין Python נכשל. הקובץ לא הופעל.'
     }
     $argsList=@('/quiet','InstallAllUsers=0',('TargetDir='+ (Quote $runtime)), 'Include_launcher=0','Include_tcltk=1','Include_pip=0','Include_test=0','Include_doc=0','Include_dev=0','Include_tools=0','Include_symbols=0','Shortcuts=0','AssociateFiles=0','PrependPath=0','AppendPath=0')
     $proc=Start-Process -FilePath $installer -ArgumentList $argsList -Wait -PassThru
@@ -49,20 +62,20 @@ try {
     }
   }
   & $python -c "import sys,sqlite3,tkinter,ssl; assert sys.version_info >= (3,10); t=tkinter.Tcl(); print(sys.version)"
-  if ($LASTEXITCODE -ne 0) { throw 'Python runtime verification failed.' }
+  if ($LASTEXITCODE -ne 0) { throw 'בדיקת סביבת ההרצה של Python נכשלה.' }
   Set-Content -LiteralPath (Join-Path $root 'runtime-path.txt') -Value $pythonw -Encoding Unicode
   if (-not (Test-Path (Join-Path $source 'release-trust.json'))) {
-    throw 'Release trust file missing. Use the EXE built by GitHub Actions.'
+    throw 'חסר קובץ אימות הגרסה. יש להשתמש במתקין הרשמי מסוג EXE.'
   }
   # Verify the package with the provisioned public key before replacing any controller.
   & $python -c "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); import updates; p=Path(sys.argv[1]); raw=(p/'release.zip').read_bytes(); updates.verify_signature(raw,(p/'release.zip.sig').read_bytes(),updates.trust(p)); updates.inspect_release(raw)" $source
-  if ($LASTEXITCODE -ne 0) { throw 'Release signature or package verification failed.' }
+  if ($LASTEXITCODE -ne 0) { throw 'אימות חתימת הגרסה או חבילת ההתקנה נכשל.' }
   $oldTrust = Join-Path $root 'release-trust.json'
   if (Test-Path $oldTrust) {
     $old = Get-Content -LiteralPath $oldTrust -Raw | ConvertFrom-Json
     $new = Get-Content -LiteralPath (Join-Path $source 'release-trust.json') -Raw | ConvertFrom-Json
     if ($old.repository -ne $new.repository -or $old.n -ne $new.n -or $old.e -ne $new.e) {
-      throw 'Release source or signing key changed. Automatic trust replacement refused.'
+      throw 'מקור הגרסה או מפתח החתימה השתנו. החלפת המפתח נדחתה.'
     }
   }
   Copy-Item -LiteralPath (Join-Path $source 'release-trust.json') -Destination $root -Force
@@ -70,16 +83,20 @@ try {
   foreach ($file in @('controller.pyw','updates.py','Start Task Manager.vbs','Stop Task Manager.vbs','Enable Start at Login.vbs','Disable Start at Login.vbs','Task Manager.url')) {
     Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $root $file) -Force
   }
+  $env:TASK_MANAGER_INSTALLER_HOST = '1'
   $proc=Start-Process -FilePath $pythonw -ArgumentList @((Quote (Join-Path $root 'controller.pyw')),'--install',(Quote (Join-Path $source 'release.zip'))) -PassThru
   $proc.WaitForExit()
   if ($proc.ExitCode -ne 0) { throw "Task Manager installation failed (exit $($proc.ExitCode)). See controller.log." }
   $shell=New-Object -ComObject WScript.Shell
-  $desktop=$shell.SpecialFolders.Item('Desktop')
-  $link=$shell.CreateShortcut((Join-Path $desktop 'Task Manager.lnk'))
-  $link.TargetPath=Join-Path $env:SystemRoot 'System32\wscript.exe'
-  $link.Arguments=Quote (Join-Path $root 'Start Task Manager.vbs')
-  $link.WorkingDirectory=$root
-  $link.Save()
+  if ($DesktopMode -eq 'Enable') {
+    $desktop=$shell.SpecialFolders.Item('Desktop')
+    $link=$shell.CreateShortcut((Join-Path $desktop 'Task Manager.lnk'))
+    $link.TargetPath=Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $link.Arguments=Quote (Join-Path $root 'Start Task Manager.vbs')
+    $link.WorkingDirectory=$root
+    $link.Description='ניהול משימות'
+    $link.Save()
+  }
   $startup=$shell.SpecialFolders.Item('Startup')
   $startupLink=Join-Path $startup 'Task Manager Local.lnk'
   if ($StartupMode -eq 'Disable') {
@@ -92,9 +109,12 @@ try {
     $link.WindowStyle=7
     $link.Save()
   }
-  Message "Installation complete. The desktop shortcut is ready."
+  Message 'ההתקנה הסתיימה בהצלחה.'
+  if (-not $InstallerHost -and $env:TASK_MANAGER_NO_UI -ne '1') {
+    Start-Process 'http://127.0.0.1:8765/'
+  }
 } catch {
   Write-Host $_
-  Message ("Installation did not complete: "+$_.Exception.Message+"`n`nLog: "+$log)
+  Message ("ההתקנה נכשלה. לפרטים עיין ביומן ההתקנה:"+"`n"+$log)
   exit 1
 } finally { try { Stop-Transcript | Out-Null } catch {} }
