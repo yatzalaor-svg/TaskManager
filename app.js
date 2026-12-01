@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="5.7.3";
+const VERSION="5.8.0";
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
 const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){b.title=title;b.setAttribute("aria-label",title)}return b};
@@ -7,7 +7,7 @@ const add=(parent,...children)=>{for(const child of children)if(child)parent.app
 let stopped=false, undoQueued=false;
 let S=null, viewDay=null, tab="work", busy=false, editTask=null, catId=null, planned="", deadline="", dateCallback=null, drag=null, toastTimer;
 let reminder="", completionTask=null, completionDay="", completionMerge=null, archiveMode="all", archiveGroup="day", archiveFrom="", archiveTo="", soundChanges={};
-const priorities={high:"דחוף",normal:"רגיל",low:"עדיפות נמוכה"};
+const priorities={high:"דחוף",normal:"רגיל",low:"נמוכה",waiting:"בהמתנה"};
 const statuses={pending:["○ לא טופלה","pending"],treated:["◐ טופלה, טרם הושלמה","treated"],completed:["✓ הושלמה","done"],rescheduled:["↪ הועברה לתאריך אחר","muted"],cancelled:["− הוסרה","muted"]};
 const greg=new Intl.DateTimeFormat("he-IL",{calendar:"gregory",day:"2-digit",month:"2-digit",year:"numeric",timeZone:"UTC"});
 const heb=new Intl.DateTimeFormat("he-IL-u-ca-hebrew",{day:"numeric",month:"long",year:"numeric",timeZone:"UTC"});
@@ -127,13 +127,30 @@ function openDuplicate(t){
  choices.append(btn("בחירת תאריך עצמאי",()=>openDate(shift(base,7)>=min?shift(base,7):min,duplicate,min,null,"שכפל — בחירת תאריך"),"duplicate-option"));
  dlg.showModal();
 }
+function openPriority(t){
+ const dlg=$("priorityDialog"), choices=$("priorityChoices");
+ choices.replaceChildren();
+ for(const key of ["high","normal","low","waiting"]){
+  const b=btn(priorities[key],async()=>{
+   if(key===t.priority){dlg.close();return}
+   if(busy)return;
+   for(const option of choices.children)option.disabled=true;
+   try{await action("task_priority",{id:t.id,priority:key},viewDay,"priorityDialog")}
+   finally{for(const option of choices.children)option.disabled=false}
+  },"priority-option priority-"+key+(key===t.priority?" selected":""));
+  b.setAttribute("aria-pressed",String(key===t.priority));
+  choices.append(b);
+ }
+ dlg.showModal();
+ choices.querySelector(".selected").focus();
+}
 function renderTask(t,j,len){
  const row=el("div","task");row.dataset.task=t.id;
  const main=el("div","task-main"),meta=el("div","task-meta");
  const title=el("span","task-title",t.title);title.title=t.title;
  const notes=t.notes?el("span","notes",t.notes):null;if(notes)notes.title=t.notes;
  const due=dueNode(t);if(due)due.title=due.textContent;
- add(meta,el("span",t.priority,priorities[t.priority]),due,t.reminder_at?el("span","reminder-tag","🔔 "+fmtTime(t.reminder_at)):null,viewDay===S.today&&t.status!=="pending"?statusNode(t):null);
+ add(meta,btn(priorities[t.priority],()=>openPriority(t),"priority-label priority-"+t.priority,"שינוי עדיפות: "+priorities[t.priority]),due,t.reminder_at?el("span","reminder-tag","🔔 "+fmtTime(t.reminder_at)):null,viewDay===S.today&&t.status!=="pending"?statusNode(t):null);
  add(main,title,meta,notes);
  const ac=el("div","actions");
  if(viewDay===S.today){

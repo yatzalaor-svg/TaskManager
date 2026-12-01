@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.7.3"
+VERSION = "5.8.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -38,7 +38,7 @@ REMINDER_STATUS = "מנגנון תזכורות שולחני מתחיל"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL, pos INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL REFERENCES categories(id), title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL CHECK(priority IN ('normal','high','low')), planned TEXT NOT NULL, deadline TEXT, pos INTEGER NOT NULL, created TEXT NOT NULL, completed_at TEXT, deleted_at TEXT);
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL REFERENCES categories(id), title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL CHECK(priority IN ('normal','high','low','waiting')), planned TEXT NOT NULL, deadline TEXT, pos INTEGER NOT NULL, created TEXT NOT NULL, completed_at TEXT, deleted_at TEXT);
 CREATE TABLE IF NOT EXISTS daily(day TEXT NOT NULL, task_id INTEGER NOT NULL REFERENCES tasks(id), title TEXT NOT NULL, category_name TEXT NOT NULL, category_id INTEGER NOT NULL, priority TEXT NOT NULL, deadline TEXT, status TEXT NOT NULL CHECK(status IN ('pending','treated','completed','rescheduled','cancelled')), event_at TEXT, pos INTEGER NOT NULL, category_pos INTEGER NOT NULL, PRIMARY KEY(day, task_id));
 CREATE TABLE IF NOT EXISTS completion_meta(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), day TEXT NOT NULL, old_status TEXT, old_event TEXT);
 CREATE TABLE IF NOT EXISTS completion_future(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), payload TEXT NOT NULL);
@@ -85,6 +85,38 @@ def connect():
     c.execute("PRAGMA foreign_keys=ON")
     c.execute("PRAGMA busy_timeout=15000")
     return c
+def migrate_priority():
+    """Expand the SQLite CHECK constraint without losing linked records."""
+    with contextlib.closing(connect()) as c:
+        row=c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()
+        if not row or "'waiting'" in row[0]: return
+        old_sql=row[0]
+        old_check="CHECK(priority IN ('normal','high','low'))"
+        if old_check not in old_sql:
+            raise RuntimeError("מבנה העדיפות במסד הנתונים אינו מוכר")
+        backup(DATA/"backups"/"before-v5.8.0-priority.sqlite3")
+        # SQLite table rebuild: foreign keys must be disabled outside the transaction.
+        c.execute("PRAGMA foreign_keys=OFF")
+        try:
+            with c:
+                c.execute("BEGIN IMMEDIATE")
+                cols=[r[1] for r in c.execute("PRAGMA table_info(tasks)")]
+                create=old_sql.replace(old_check,"CHECK(priority IN ('normal','high','low','waiting'))")
+                create=create.replace("CREATE TABLE tasks", "CREATE TABLE tasks_new",1)
+                if create==old_sql or not create.startswith("CREATE TABLE tasks_new"):
+                    raise RuntimeError("מבנה הטבלה אינו מוכר")
+                indexes=[r[0] for r in c.execute("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='tasks' AND sql IS NOT NULL")]
+                c.execute(create)
+                names=",".join('"'+k.replace('"','""')+'"' for k in cols)
+                c.execute(f"INSERT INTO tasks_new({names}) SELECT {names} FROM tasks")
+                c.execute("DROP TABLE tasks")
+                c.execute("ALTER TABLE tasks_new RENAME TO tasks")
+                for sql in indexes: c.execute(sql)
+                if c.execute("PRAGMA foreign_key_check").fetchone():
+                    raise RuntimeError("בדיקת קשרי הנתונים נכשלה")
+        finally:
+            c.execute("PRAGMA foreign_keys=ON")
+
 def init():
     DATA.mkdir(parents=True,exist_ok=True)
     if DB.exists():
@@ -98,6 +130,7 @@ def init():
             backup(DATA/"backups"/("before-v5.1.1-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
         if old_cols and "reminder_at" not in old_cols:
             backup(DATA/"backups"/("before-v2-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
+    if DB.exists(): migrate_priority()
     with contextlib.closing(connect()) as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
@@ -131,6 +164,13 @@ def refresh(c,day):
     c.execute("""UPDATE daily SET (title,category_name,category_id,priority,deadline,pos,category_pos)=
       (SELECT t.title,k.name,k.id,t.priority,t.deadline,t.pos,k.pos FROM tasks t JOIN categories k ON k.id=t.category_id WHERE t.id=daily.task_id)
       WHERE day=? AND status IN ('pending','treated') AND task_id IN (SELECT id FROM tasks WHERE planned=? AND completed_at IS NULL AND deleted_at IS NULL)""",(day,day))
+def prune_waiting_history(c):
+    # The current day snapshot is needed for treatment and completion; only
+    # unattended waiting records from earlier days are excluded.
+    c.execute("""DELETE FROM daily WHERE priority='waiting' AND status='pending'
+        AND event_at IS NULL AND EXISTS (SELECT 1 FROM tasks t
+        WHERE t.id=daily.task_id AND daily.day<t.planned)""")
+
 def next_pos(c,cat,day):
     return c.execute("SELECT COALESCE(MAX(pos),-1)+1 FROM tasks WHERE category_id=? AND planned=? AND "+active_sql(),(cat,day)).fetchone()[0]
 def extended_day(c):
@@ -160,6 +200,7 @@ def rollover(c):
         last=nxt
     c.execute("UPDATE settings SET value=? WHERE key='last_day'",(current,))
     refresh(c,current)
+    prune_waiting_history(c)
 def sync_capture(c,automatic=True):
     if sync.get(c,"workspace") and not sync.get(c,"joining"): sync.capture(c,automatic)
 def rows(c,sql,args=()): return [dict(r) for r in c.execute(sql,args)]
@@ -290,6 +331,7 @@ def save_sounds(c,p):
         c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",("sound_"+k,digest))
 def dispatch(c,p):
     if p.get("action")=="undo": undo(c); rollover(c); return
+    if p.get("action")=="task_priority" and task(c,p.get("id"))["priority"]==p.get("priority"): return
     if p.get("action")=="extended_day":
         # Mode switches must not rewind task snapshots or resurrect a prior mode on undo.
         value=p.get("day")
@@ -324,6 +366,14 @@ def dispatch(c,p):
 class HistoryResetRequired(ValueError):
     pass
 
+def purge_task_data(c,r,forget_reminder=True):
+    i=r["id"]
+    for table in ("completion_meta","completion_future","daily"):
+        c.execute("DELETE FROM "+table+" WHERE task_id=?",(i,))
+    if forget_reminder and r["reminder_token"]:
+        c.execute("DELETE FROM reminder_delivered WHERE token=?",(r["reminder_token"],))
+    c.execute("DELETE FROM tasks WHERE id=?",(i,))
+
 def act(c,p):
     a=p.get("action"); td=operating_day(c); pin=extended_day(c)
     if a=="category_add":
@@ -342,7 +392,7 @@ def act(c,p):
         cat=category(c,p.get("category_id"))["id"]; title=textval(p.get("title")); day=dayval(p.get("planned"))
         if day<td: raise ValueError("לא ניתן לתכנן משימה לתאריך שעבר")
         priority=p.get("priority")
-        if priority not in ("normal","high","low"): raise ValueError("עדיפות לא תקינה")
+        if priority not in ("normal","high","low","waiting"): raise ValueError("עדיפות לא תקינה")
         deadline=deadlineval(p.get("deadline")); reminder=deadlineval(p.get("reminder_at")); notes=p.get("notes","")
         if not isinstance(notes,str) or len(notes)>10000: raise ValueError("הערות ארוכות מדי")
         if a=="task_add":
@@ -359,6 +409,11 @@ def act(c,p):
             if reminder and r["reminder_at"] and reminder==r["reminder_at"][:16]: reminder=r["reminder_at"]
             pos=r["pos"] if (cat,day)==(r["category_id"],r["planned"]) else next_pos(c,cat,day)
             c.execute("UPDATE tasks SET category_id=?,title=?,notes=?,priority=?,planned=?,deadline=?,pos=?,reminder_at=?,reminder_token=? WHERE id=?",(cat,title,notes,priority,day,deadline,pos,reminder,r["reminder_token"] if reminder==r["reminder_at"] else uuid.uuid4().hex if reminder else None,r["id"]))
+    elif a=="task_priority":
+        r=task(c,p.get("id"))
+        priority=p.get("priority")
+        if priority not in ("normal","high","low","waiting"): raise ValueError("עדיפות לא תקינה")
+        c.execute("UPDATE tasks SET priority=? WHERE id=?",(priority,r["id"]))
     elif a=="task_duplicate":
         r=task(c,p.get("id"))
         if p.get("source_planned")!=r["planned"]:
@@ -392,11 +447,14 @@ def act(c,p):
         elif a!="task_delete" and r["planned"]!=td:
             raise ValueError("אפשר לסמן טיפול או השלמה רק במשימות של היום")
         if a=="task_delete":
-            c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,r["id"]))
-            if pin or r["planned"]==td:
-                c.execute("UPDATE daily SET status='cancelled' WHERE day=? AND task_id=?",(target,r["id"]))
+            if r["priority"]=="waiting":
+                purge_task_data(c,r,forget_reminder=False)
+            else:
+                c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,r["id"]))
+                if pin or r["planned"]==td:
+                    c.execute("UPDATE daily SET status='cancelled' WHERE day=? AND task_id=?",(target,r["id"]))
         elif a=="complete":
-            set_completion(c,r,event)
+            set_completion(c,r,pin+"T23:59:59" if pin else event)
         elif a=="treated_schedule":
             # A postponed task is still treated on its action day. Never create
             # pending journal rows in the gap; retain the task's actual metadata.
@@ -431,11 +489,7 @@ def act(c,p):
             raise ValueError("משימה זו לא רשומה ביום זה, בטל מצב 'הארך יום' לפני סימון פעולות במשימה זו")
         r=c.execute("SELECT * FROM tasks WHERE id=?",(i,)).fetchone()
         if not r: raise ValueError("המשימה אינה קיימת")
-        c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
-        c.execute("DELETE FROM completion_future WHERE task_id=?",(i,))
-        c.execute("DELETE FROM daily WHERE task_id=?",(i,))
-        if r["reminder_token"]: c.execute("DELETE FROM reminder_delivered WHERE token=?",(r["reminder_token"],))
-        c.execute("DELETE FROM tasks WHERE id=?",(i,))
+        purge_task_data(c,r)
     elif a=="completion_cancel":
         i=p.get("id")
         r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL",(i,)).fetchone()

@@ -60,8 +60,8 @@ def run_desktop(api):
         current.attributes("-topmost",True)
         current.resizable(False,False)
         current.configure(bg=bg)
-        label={"high":"דחוף","normal":"רגיל","low":"עדיפות נמוכה"}[r["priority"]]
-        color={"high":"#b32424","normal":"#235fa0","low":"#177348"}[r["priority"]]
+        label={"high":"דחוף","normal":"רגיל","low":"נמוכה","waiting":"בהמתנה"}[r["priority"]]
+        color={"high":"#b32424","normal":"#235fa0","low":"#177348","waiting":"#6b7280"}[r["priority"]]
         tk.Frame(current,bg=color,height=4).pack(fill="x")
         def lab(parent,text,font,fg=ink):
             return tk.Label(parent,text=text,font=font,fg=fg,bg=bg,anchor="e")

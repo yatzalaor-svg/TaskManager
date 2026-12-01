@@ -214,3 +214,17 @@ main{max-width:1440px;padding:12px 14px}
 .updates-heading h2{margin:0}
 #updatesDialog .dialog-actions{flex-wrap:wrap;gap:7px}
 #updatesDialog button{max-width:100%;white-space:normal}
+
+/* Inline priority picker: color matches drag handle, no extra row height. */
+.drag.grip-waiting{color:#6b7280}
+.priority-high{--priority-color:#c62828}
+.priority-normal{--priority-color:#1768bf}
+.priority-low{--priority-color:#168044}
+.priority-waiting{--priority-color:#6b7280}
+.task-meta .priority-label{color:var(--priority-color);font-size:13px;font-weight:600;background:transparent;border:0;padding:0 2px;border-radius:3px;line-height:inherit;flex:none}
+.task-meta .priority-label:hover{background:#edf2f5;text-decoration:underline}
+#priorityDialog{width:min(225px,calc(100% - 24px));padding:12px}
+#priorityDialog h2{font-size:16px;margin:0 0 8px}
+#priorityChoices{display:grid;gap:5px}
+#priorityChoices .priority-option{font-size:13px;padding:4px 8px;color:var(--priority-color);text-align:right}
+#priorityChoices .selected{background:#e7eef0;border-color:var(--priority-color);box-shadow:inset -3px 0 var(--priority-color);font-weight:700}

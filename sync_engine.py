@@ -65,7 +65,10 @@ def automatic_change(before, after):
     if x["planned"]==y["planned"] and x["pos"]!=y["pos"]: return False
     if before["meta"]!=after["meta"] or before["future"]!=after["future"]: return False
     old={r["day"]:r for r in before["daily"]}; new={r["day"]:r for r in after["daily"]}
-    if not old.keys()<=new.keys(): return False
+    for day in old.keys()-new.keys():
+        r=old[day]
+        if not (r["priority"]=="waiting" and r["status"]=="pending" and r["event_at"] is None and day<y["planned"]):
+            return False
     for day,r in new.items():
         if day in old:
             if (r["status"],r["event_at"])!=(old[day]["status"],old[day]["event_at"]): return False
@@ -125,6 +128,10 @@ def _inflate(entity, fields):
         r={k[2]:v for k,v in fields.items() if k[0]=="journal" and k[1]==day}
         r.update(day=day,task_id=t["id"],status=value[0],event_at=value[1])
         daily.append(r)
+    # Discard only unattended waiting snapshots before the new planned date.
+    # Real treatment/completion and old non-waiting history are retained.
+    daily=[r for r in daily if not (r.get("priority")=="waiting" and r["status"]=="pending"
+                                    and r["event_at"] is None and r["day"]<t["planned"])]
     # Completion is one linked operation: preserve exactly one completion
     # record, and keep later journal entries only in the restoration stash.
     if t["completed_at"]:

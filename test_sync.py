@@ -451,6 +451,94 @@ def test_field_level_merge():
             api.DATA,api.DB,api.today,api.now=original
     print("PASS: per-field 3-device merge, causal edits, both conflict policies, hard/soft removal ordering, shared policy, undo and coherent journal.")
 
+
+def test_waiting_priority():
+    import datetime as dt
+    import sqlite3
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp);share=base/"shared";share.mkdir()
+        clock=[dt.date(2030,1,10)]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,a=="extended_day")
+        def add(title,priority="normal"):
+            act("task_add",category_id=1,title=title,notes="",priority=priority,planned=api.today())
+            return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
+        def config(create=False):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def sync():
+            x=api.sync_request({"op":"now"});assert not x["error"] and not x["conflicts"],x
+        def roll():
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c)
+        def journal(i):
+            return q("SELECT day,status,priority FROM daily WHERE task_id=? ORDER BY day",(i,))
+        try:
+            # Build a real pre-upgrade schema, including linked data and undo.
+            api.DATA=base/"a";api.DATA.mkdir();api.DB=api.DATA/"tasks.sqlite3"
+            with sqlite3.connect(api.DB) as c:
+                c.executescript(api.SCHEMA.replace(",'waiting'",""))
+                c.execute("INSERT INTO settings VALUES ('last_day',?),('near_hours','24')",(api.today(),))
+                c.execute("INSERT INTO categories VALUES (1,'old',0,0)")
+                c.execute("INSERT INTO tasks VALUES (1,1,'old','notes','normal',?,NULL,0,?,NULL,NULL)",(api.today(),api.stamp()))
+                api.snapshot(c,api.today())
+            use("a")
+            assert q("SELECT title,notes FROM tasks WHERE id=1")==[{"title":"old","notes":"notes"}]
+            assert journal(1)[0]["status"]=="pending"
+            assert (api.DATA/"backups"/"before-v5.8.0-priority.sqlite3").is_file()
+            assert not q("PRAGMA foreign_key_check")
+            i=add("waiting","waiting")
+            j=add("switch")
+            k=add("extended")
+            l=add("waiting-treated","waiting")
+            act("treated",id=l)
+            config(True);use("b");config();use("c");config()
+            # Change priority on one device while another rolls forward.
+            use("a");act("task_priority",id=j,priority="waiting")
+            clock[0]+=dt.timedelta(days=1)
+            use("b");roll()
+            use("a");roll()
+            use("c");roll()
+            for n in ("a","b","c","a","c","b","a"):
+                use(n);sync()
+            for n in ("a","b","c"):
+                use(n)
+                for ident in (i,j):
+                    assert journal(ident)==[{"day":api.today(),"status":"pending","priority":"waiting"}],(n,ident,journal(ident))
+                assert journal(l)[0]["status"]=="treated"
+                assert not q("PRAGMA foreign_key_check")
+            # Extended completion default, manual adjustment and ordinary completion.
+            use("a");act("extended_day",day="2030-01-10");act("complete",id=k)
+            assert q("SELECT completed_at FROM tasks WHERE id=?",(k,))[0]["completed_at"]=="2030-01-10T23:59:59"
+            act("completion_edit",id=k,completed_at="2030-01-10T20:00:00")
+            assert q("SELECT completed_at FROM tasks WHERE id=?",(k,))[0]["completed_at"]=="2030-01-10T20:00:00"
+            act("extended_day",day=None)
+            # Quick change can be undone, removal purges all history and can be undone.
+            act("task_priority",id=j,priority="high");act("undo")
+            assert q("SELECT priority FROM tasks WHERE id=?",(j,))[0]["priority"]=="waiting"
+            act("task_delete",id=l)
+            assert not journal(l) and not q("SELECT * FROM tasks WHERE id=?",(l,))
+            act("undo");assert journal(l)[0]["status"]=="treated"
+            act("task_delete",id=l)
+            act("complete",id=1)
+            assert q("SELECT completed_at FROM tasks WHERE id=1")[0]["completed_at"]=="2030-01-11T12:30:00"
+            for n in ("a","b","c","a","b"):
+                use(n);sync()
+                assert not journal(l) and not q("SELECT * FROM tasks WHERE id=?",(l,))
+                assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
+                assert not q("PRAGMA foreign_key_check")
+        finally:
+            api.DATA,api.DB,api.today,api.now=original
+    print("PASS: waiting schema migration, quick priority and undo, midnight merge, waiting deletion, actual treatments and extended completion.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -458,3 +546,4 @@ if __name__=="__main__":
     test_install_order()
     test_automatic_midnight_resolution()
     test_field_level_merge()
+    test_waiting_priority()
