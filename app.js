@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="5.8.0";
+const VERSION="5.8.1";
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
 const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){b.title=title;b.setAttribute("aria-label",title)}return b};
@@ -158,7 +158,7 @@ function renderTask(t,j,len){
  }
  let up=btn("↑",()=>moveTask(t,-1),"iconbtn","העלאת משימה"),down=btn("↓",()=>moveTask(t,1),"iconbtn","הורדת משימה");
  up.disabled=!canReorder()||j===0;down.disabled=!canReorder()||j===len-1;
- add(ac,rowIcon("duplicate",()=>openDuplicate(t),"שכפל משימה"),up,down,btn("עריכה",()=>openEditor(t),"small"),rowIcon("remove",e=>action(e.ctrlKey?"purge_task":"task_delete",{id:t.id,from_work:true}),"הסרה רגילה: שמירה ביומן. Ctrl + לחיצה: מחיקה לצמיתות מכל הימים ומהארכיון"));
+ add(ac,rowIcon("duplicate",()=>openDuplicate(t),"שכפל משימה"),up,down,btn("עריכה",()=>openEditor(t),"small"),rowIcon("remove",e=>action(e.ctrlKey?"purge_task":"task_delete",{id:t.id,from_work:true}),t.priority==="waiting"?"הסרה רגילה: ללא רישום אם לא טופלה; אחרת כמו משימה רגילה. Ctrl + לחיצה: מחיקה לצמיתות":"הסרה רגילה: שמירה ביומן. Ctrl + לחיצה: מחיקה לצמיתות מכל הימים ומהארכיון"));
  return add(row,handle("task",t.id,t.priority),main,ac)
 }
 function purgeButton(id){return btn("×",()=>action("purge_task",{id}),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון (לא ניתן לבטל)")}

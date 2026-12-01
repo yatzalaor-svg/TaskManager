@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.8.0"
+VERSION = "5.8.1"
 import sync_engine as sync
 import updates
 import subprocess
@@ -447,7 +447,11 @@ def act(c,p):
         elif a!="task_delete" and r["planned"]!=td:
             raise ValueError("אפשר לסמן טיפול או השלמה רק במשימות של היום")
         if a=="task_delete":
-            if r["priority"]=="waiting":
+            # Only an untouched waiting task is removed without a journal trace.
+            # Explicit treatment survives ordinary removal, as for other priorities.
+            handled=c.execute("""SELECT 1 FROM daily WHERE task_id=?
+                AND (status IN ('treated','completed') OR event_at IS NOT NULL) LIMIT 1""",(r["id"],)).fetchone()
+            if r["priority"]=="waiting" and not handled:
                 purge_task_data(c,r,forget_reminder=False)
             else:
                 c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,r["id"]))

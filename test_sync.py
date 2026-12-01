@@ -484,7 +484,7 @@ def test_waiting_priority():
         try:
             # Build a real pre-upgrade schema, including linked data and undo.
             api.DATA=base/"a";api.DATA.mkdir();api.DB=api.DATA/"tasks.sqlite3"
-            with sqlite3.connect(api.DB) as c:
+            with contextlib.closing(sqlite3.connect(api.DB)) as c,c:
                 c.executescript(api.SCHEMA.replace(",'waiting'",""))
                 c.execute("INSERT INTO settings VALUES ('last_day',?),('near_hours','24')",(api.today(),))
                 c.execute("INSERT INTO categories VALUES (1,'old',0,0)")
@@ -521,18 +521,48 @@ def test_waiting_priority():
             act("completion_edit",id=k,completed_at="2030-01-10T20:00:00")
             assert q("SELECT completed_at FROM tasks WHERE id=?",(k,))[0]["completed_at"]=="2030-01-10T20:00:00"
             act("extended_day",day=None)
-            # Quick change can be undone, removal purges all history and can be undone.
+            # Quick change can be undone; untouched waiting removal is a purge.
+            # An explicitly treated waiting task uses normal removal.
             act("task_priority",id=j,priority="high");act("undo")
             assert q("SELECT priority FROM tasks WHERE id=?",(j,))[0]["priority"]=="waiting"
+            act("task_delete",id=i)
+            assert not journal(i) and not q("SELECT * FROM tasks WHERE id=?",(i,))
+            act("undo");assert journal(i)[0]["status"]=="pending"
+            act("task_delete",id=i)
             act("task_delete",id=l)
-            assert not journal(l) and not q("SELECT * FROM tasks WHERE id=?",(l,))
+            assert journal(l)==[
+                {"day":"2030-01-10","status":"treated","priority":"waiting"},
+                {"day":"2030-01-11","status":"cancelled","priority":"waiting"}]
+            assert q("SELECT deleted_at FROM tasks WHERE id=?",(l,))[0]["deleted_at"]
             act("undo");assert journal(l)[0]["status"]=="treated"
             act("task_delete",id=l)
+            # Same-day treatment and normal removal keep the same journal
+            # status/event behavior for waiting and regular tasks.
+            same=add("waiting-same-day","waiting")
+            regular=add("regular-same-day")
+            for ident in (same,regular):
+                act("treated",id=ident)
+                act("task_delete",id=ident)
+            def action_rows(ident):
+                return q("SELECT day,status,event_at FROM daily WHERE task_id=? ORDER BY day",(ident,))
+            assert action_rows(same)==action_rows(regular)
+            assert action_rows(same)[0]["event_at"]
+            # Completion behaves like all other priorities.
+            w=add("waiting-complete","waiting")
+            act("complete",id=w)
+            assert journal(w)==[{"day":api.today(),"status":"completed","priority":"waiting"}]
             act("complete",id=1)
             assert q("SELECT completed_at FROM tasks WHERE id=1")[0]["completed_at"]=="2030-01-11T12:30:00"
             for n in ("a","b","c","a","b"):
                 use(n);sync()
-                assert not journal(l) and not q("SELECT * FROM tasks WHERE id=?",(l,))
+                assert not journal(i) and not q("SELECT * FROM tasks WHERE id=?",(i,))
+                assert journal(l)==[
+                    {"day":"2030-01-10","status":"treated","priority":"waiting"},
+                    {"day":"2030-01-11","status":"cancelled","priority":"waiting"}]
+                assert q("SELECT deleted_at FROM tasks WHERE id=?",(l,))[0]["deleted_at"]
+                assert q("SELECT completed_at FROM tasks WHERE id=?",(w,))[0]["completed_at"]
+                assert journal(w)==[{"day":api.today(),"status":"completed","priority":"waiting"}]
+                assert action_rows(same)==action_rows(regular) and action_rows(same)[0]["event_at"]
                 assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
                 assert not q("PRAGMA foreign_key_check")
         finally:
