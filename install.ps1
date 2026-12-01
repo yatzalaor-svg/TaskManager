@@ -1,5 +1,9 @@
 param([ValidateSet('Enable','Disable','Keep')][string]$StartupMode = 'Keep')
 $ErrorActionPreference = 'Stop'
+# The EXE launches Windows PowerShell 5.1, even when its parent is PowerShell 7.
+# Never inherit PS7 or user module search paths into this installer process.
+# Set this before the first command that could auto-load a module.
+$env:PSModulePath = "$PSHOME\Modules"
 $root = Join-Path $env:LOCALAPPDATA 'TaskManager'
 $source = $PSScriptRoot
 $log = Join-Path $root 'install.log'
@@ -9,13 +13,14 @@ function Quote($s) { '"' + $s + '"' }
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
   Start-Transcript -Path $log -Append | Out-Null
+  Write-Host ("PowerShell " + $PSVersionTable.PSVersion + "; module path: " + $env:PSModulePath)
   if (-not [Environment]::Is64BitOperatingSystem -or ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64')) {
     throw 'This installer is intended for 64-bit Intel/AMD Windows.'
   }
   $runtime = Join-Path $root 'runtime'
   $python = Join-Path $runtime 'python.exe'
   $pythonw = Join-Path $runtime 'pythonw.exe'
-  if (-not (Test-Path $pythonw)) {
+  if (-not (Test-Path $pythonw) -or -not (Test-Path $python)) {
     # Bundled runtime installer, no download needed for the EXE.
     $version='3.13.11'
     $installer=Join-Path $root "python-$version-amd64.exe"
@@ -29,7 +34,10 @@ try {
         Move-Item -Force $partial $installer
       } finally { if (Test-Path $partial) { Remove-Item -Force $partial } }
     }
-    $sig=Get-AuthenticodeSignature -FilePath $installer
+    # Import the inbox module from the current PowerShell edition explicitly.
+    $securityModule = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
+    Import-Module -Name $securityModule -ErrorAction Stop
+    $sig=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $installer
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
       Remove-Item -Force $installer
       throw 'Python installer signature verification failed. Nothing was executed.'
