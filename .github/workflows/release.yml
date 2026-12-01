@@ -1,0 +1,108 @@
+name: Build and publish Task Manager
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: task-manager-release
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install cryptography
+      - run: python test_sync.py
+      - run: python test_github_updates.py
+      - run: node --check app.js
+  publish:
+    needs: test
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Check release version
+        id: version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (Get-Content version.json -Raw | ConvertFrom-Json).version
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version" }
+          "TM_VERSION=$v" >> $env:GITHUB_ENV
+          $existing = gh release list --limit 100 --json tagName,isDraft,isPrerelease | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check releases' }
+          if ($existing | Where-Object { $_.tagName -eq "v$v" -and -not $_.isDraft }) {
+            "publish=false" >> $env:GITHUB_OUTPUT
+          } else {
+            "publish=true" >> $env:GITHUB_OUTPUT
+          }
+      - name: Sign update package
+        if: steps.version.outputs.publish == 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          python -m pip install cryptography
+          python tools/make_release.py
+      - name: Download and verify bundled Python installer
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $p = "dist/python-3.13.11-amd64.exe"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.11/python-3.13.11-amd64.exe" -OutFile $p
+          $sig = Get-AuthenticodeSignature $p
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') { throw "Python signature verification failed" }
+      - name: Build Windows setup
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          & $iscc tools/setup.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Setup build failed' }
+          if (-not (Test-Path dist/TaskManager-Setup.exe)) { throw 'Installer missing' }
+          Get-FileHash dist/TaskManager-Setup.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  TaskManager-Setup.exe" } | Set-Content -Encoding ascii dist/TaskManager-Setup.sha256
+      - name: Smoke test Windows installer
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          $env:TASK_MANAGER_NO_UI = '1'
+          $env:TASK_MANAGER_DATA = Join-Path $env:RUNNER_TEMP 'tm-smoke-data'
+          $installRoot = Join-Path $env:LOCALAPPDATA 'TaskManager'
+          try {
+            $proc = Start-Process -FilePath (Resolve-Path dist/TaskManager-Setup.exe).Path -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=""' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Installer exit $($proc.ExitCode)" }
+            $state = Invoke-RestMethod 'http://127.0.0.1:8765/api/state' -TimeoutSec 15
+            if ($state.version -ne $env:TM_VERSION) { throw 'Installed version mismatch' }
+            if (-not (Test-Path (Join-Path $env:TASK_MANAGER_DATA 'tasks.sqlite3'))) { throw 'Database missing' }
+            if (-not (Test-Path (Join-Path $installRoot 'runtime/pythonw.exe'))) { throw 'Private runtime missing' }
+          } finally {
+            $path = Join-Path $installRoot 'runtime/pythonw.exe'
+            if (Test-Path $path) {
+              $controller = Join-Path $installRoot 'controller.pyw'
+              Start-Process -FilePath $path -ArgumentList ('"' + $controller + '"'),'--stop' -Wait
+            }
+            foreach ($file in @((Join-Path $installRoot 'install.log'),(Join-Path $installRoot 'controller.log'),(Join-Path $env:TASK_MANAGER_DATA 'server.log'))) {
+              if (Test-Path $file) { Get-Content $file -Tail 40 }
+            }
+          }
+      - name: Publish release
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create "v$env:TM_VERSION" dist/TaskManager-Setup.exe dist/TaskManager-Setup.sha256 dist/release.zip dist/release.zip.sig --target "${{ github.sha }}" --title "Task Manager $env:TM_VERSION" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
