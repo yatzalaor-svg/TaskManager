@@ -61,6 +61,7 @@ jobs:
           Invoke-WebRequest -Uri "https://www.python.org/ftp/python/3.13.11/python-3.13.11-amd64.exe" -OutFile $p
           $sig = Get-AuthenticodeSignature $p
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Python Software Foundation') { throw "Python signature verification failed" }
+          (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -LiteralPath dist/python-runtime.sha256 -Encoding ascii
       - name: Build Windows setup
         if: steps.version.outputs.publish == 'true'
         shell: pwsh
