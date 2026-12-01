@@ -193,3 +193,16 @@ main{max-width:1440px;padding:12px 14px}
 #updateDetails.update-error{color:#a12626}
 #updateDetails.update-success{color:#176655}
 @media(prefers-reduced-motion:reduce){.update-spinner{animation-duration:2s}}
+
+/* Independent task duplication and aligned compact icon controls */
+.category-actions{grid-template-columns:24px 24px 49px 30px}
+.task .actions{grid-template-columns:30px 24px 24px 49px 30px}
+.task .actions:has(.treated){grid-template-columns:68px 64px 30px 24px 24px 49px 30px}
+.row-icon{display:inline-flex;align-items:center;justify-content:center}
+.row-icon svg{width:16px;height:16px;display:block;pointer-events:none}
+.remove-icon{color:#ac4141}
+.duplicate-icon{color:#416b80}
+#duplicateName{overflow-wrap:anywhere;font-weight:600}
+#duplicateChoices{display:grid;gap:7px}
+#duplicateChoices .duplicate-option{display:flex;flex-direction:column;gap:3px;text-align:right;white-space:normal;padding:8px 10px}
+#duplicateChoices .duplicate-option .muted{font-size:12px}

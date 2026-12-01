@@ -156,6 +156,60 @@ def test_scheduled_treatment():
             api.DATA,api.DB,api.today,api.now=original
     print("PASS: scheduled treatment, validation, undo, sync, skipped days, retrospective safety, normal/Ctrl treatment.")
 
+
+def test_duplicate_task():
+    """Copies are independent entities, with relative due/reminder dates and no history."""
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp); share=base/"shared";share.mkdir()
+        api.today=lambda:"2030-01-10"
+        api.now=lambda:dt.datetime(2030,1,10,12,30)
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c)
+        def config(create):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def sync():
+            x=api.sync_request({"op":"now"});assert not x["error"],x
+        try:
+            use("a")
+            act("task_add",category_id=1,title="משימה",notes="הערה",priority="high",planned="2030-01-10",deadline="2030-01-12T23:59",reminder_at="2030-01-11T09:00")
+            source=q("SELECT * FROM tasks")[0]; i=source["id"]
+            act("treated",id=i);config(True);sync()
+            use("b");config(False);sync()
+            use("a")
+            for bad in ["2030-01-09","2030-01-10"]:
+                try: act("task_duplicate",id=i,source_planned="2030-01-10",planned=bad)
+                except ValueError: pass
+                else: raise AssertionError("Invalid duplicate date accepted")
+            try: act("task_duplicate",id=i,source_planned="2030-01-11",planned="2030-01-17")
+            except ValueError: pass
+            else: raise AssertionError("Stale source date accepted")
+            act("task_duplicate",id=i,source_planned="2030-01-10",planned="2030-01-17")
+            clone=q("SELECT * FROM tasks WHERE id!=?",(i,))[0]; j=clone["id"]
+            assert j!=i and clone["reminder_token"]!=source["reminder_token"]
+            for k in ("title","notes","priority","category_id"): assert clone[k]==source[k]
+            assert clone["planned"]=="2030-01-17" and clone["deadline"]=="2030-01-19T23:59" and clone["reminder_at"]=="2030-01-18T09:00"
+            assert clone["completed_at"] is None and clone["deleted_at"] is None
+            assert not q("SELECT * FROM daily WHERE task_id=?",(j,))
+            assert q("SELECT status FROM daily WHERE task_id=?",(i,))==[{"status":"treated"}]
+            sync();use("b");sync()
+            assert q("SELECT * FROM tasks WHERE id=?",(j,))==[clone]
+            use("a");act("undo");sync();use("b");sync()
+            assert not q("SELECT * FROM tasks WHERE id=?",(j,))
+            assert q("SELECT status FROM daily WHERE task_id=?",(i,))==[{"status":"treated"}]
+            assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
+        finally:
+            api.DATA,api.DB,api.today,api.now=original
+    print("PASS: task duplication, relative dates, independent reminder, validation, journal, sync and undo.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
+    test_duplicate_task()

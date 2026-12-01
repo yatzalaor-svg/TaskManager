@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.6.1"
+VERSION = "5.7.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -356,6 +356,21 @@ def act(c,p):
             if reminder and r["reminder_at"] and reminder==r["reminder_at"][:16]: reminder=r["reminder_at"]
             pos=r["pos"] if (cat,day)==(r["category_id"],r["planned"]) else next_pos(c,cat,day)
             c.execute("UPDATE tasks SET category_id=?,title=?,notes=?,priority=?,planned=?,deadline=?,pos=?,reminder_at=?,reminder_token=? WHERE id=?",(cat,title,notes,priority,day,deadline,pos,reminder,r["reminder_token"] if reminder==r["reminder_at"] else uuid.uuid4().hex if reminder else None,r["id"]))
+    elif a=="task_duplicate":
+        r=task(c,p.get("id"))
+        if p.get("source_planned")!=r["planned"]:
+            raise ValueError("תאריך המשימה השתנה. יש לפתוח את חלונית השכפול מחדש.")
+        day=dayval(p.get("planned"))
+        if day<=r["planned"] or day<td:
+            raise ValueError("יש לבחור תאריך מאוחר מתאריך המשימה, שאינו בעבר.")
+        category(c,r["category_id"])
+        delta=dt.date.fromisoformat(day)-dt.date.fromisoformat(r["planned"])
+        def shifted(value):
+            if not value: return None
+            return (dt.datetime.fromisoformat(value)+delta).isoformat(timespec="seconds" if len(value)>16 else "minutes")
+        deadline=shifted(r["deadline"]); reminder=shifted(r["reminder_at"])
+        c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                  (sync.uid(c,"tasks"),r["category_id"],r["title"],r["notes"],r["priority"],day,deadline,next_pos(c,r["category_id"],day),stamp(),reminder,uuid.uuid4().hex if reminder else None))
     elif a=="task_order":
         day=dayval(p.get("day")); cat=category(c,p.get("category_id"))["id"]; r=task(c,p.get("id")); ids=p.get("ids")
         if r["planned"]!=day or day<td: raise ValueError("לא ניתן לשנות את סדר המשימה בתאריך זה")
