@@ -292,3 +292,12 @@ main{max-width:1440px;padding:12px 14px}
 #editorFeedback{display:flex;flex:1 1 250px;min-width:0;flex-wrap:wrap;align-items:center;gap:5px;color:#9b2525;font-size:13px;text-align:right}
 #editorFeedback .editor-feedback-message{flex:1 0 100%}
 #editorFeedback button{white-space:normal;color:#145c50}
+
+/* Compact status summary and room between a diary slot and its controls. */
+.task > .schedule-time{margin-left:8px}
+.stats .stat-done{color:#17613f}
+.stats .stat-partial{color:#235f9e}
+.stats .stat-continuation{color:#71438f}
+.stats .stat-pending{color:#8b5c19}
+.reorder-blocked:not(:disabled){opacity:.6}
+#reorderDialog{max-width:min(440px,92vw)}

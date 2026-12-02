@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.2.0"
+VERSION = "6.2.1"
 import sync_engine as sync
 import updates
 import subprocess
@@ -200,49 +200,94 @@ def category(c,i):
 def diary_category(c,i):
     r=c.execute("SELECT diary FROM categories WHERE id=?",(i,)).fetchone()
     return bool(r and r["diary"])
-class ScheduleConflict(ValueError): pass
+class ScheduleConflict(ValueError):
+    def __init__(self,message,options=()):
+        super().__init__(message)
+        self.options=list(options)
 class SchedulePast(ValueError): pass
 
 def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=None):
-    """Validate a slot; optionally move overlapping slots in one transaction.
-    Completed appointments are fixed, and no appointment crosses midnight."""
+    """Plan a diary insertion before applying any updates.
+    Manual adjacent appointments are valid; automatic moves leave a minute."""
     if not diary_category(c,cat):
         return None,None
     if not all(isinstance(v,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (start,end)) or start>=end:
         raise ValueError("יש להזין שעות התחלה וסיום תקינות באותו יום; שעת הסיום חייבת להיות מאוחרת משעת ההתחלה.")
     if confirm_past is False and day+"T"+start < now().strftime("%Y-%m-%dT%H:%M"):
         raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
-    if push not in (None,"down","up"):
+    if push not in (None,"down","up","move_down","move_up"):
         raise ValueError("כיוון הזזה לא תקין")
     group=c.execute("""SELECT id,start_time,end_time,completed_at FROM tasks
         WHERE category_id=? AND planned=? AND deleted_at IS NULL AND id!=?
         ORDER BY start_time,id""",(cat,day,exclude or 0)).fetchall()
-    if not any(r["start_time"]<end and r["end_time"]>start for r in group):
-        return start,end
-    if push is None:
-        raise ScheduleConflict("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן באותו יום.")
     def minutes(t):
         h,m=map(int,t.split(":")); return h*60+m
     def clock(n): return f"{n//60:02d}:{n%60:02d}"
-    cursor=minutes(end if push=="down" else start)
-    changes=[]
-    for r in (group if push=="down" else reversed(group)):
-        a,b=minutes(r["start_time"]),minutes(r["end_time"])
-        if push=="down":
-            if b<=minutes(start): continue
-            if a>=cursor: break
-            x,y=cursor,cursor+b-a; cursor=y
+    a,b=minutes(start),minutes(end)
+    slots=[(minutes(r["start_time"]),minutes(r["end_time"]),r) for r in group]
+    overlap=[(x,y,r) for x,y,r in slots if x<b and y>a]
+    if not overlap:
+        return start,end
+    duration=b-a
+    def fits(x,y):
+        return 0<=x<y<1440 and all(y+1<=u or x>=v+1 for u,v,r in slots)
+    def plan(direction):
+        if direction=="move_up":
+            y=min(x for x,_,_ in overlap)-1
+            x=y-duration
+            return (x,y,[]) if fits(x,y) else None
+        if direction=="move_down":
+            x=max(y for _,y,_ in overlap)+1
+            y=x+duration
+            return (x,y,[]) if fits(x,y) else None
+        cursor=b+1 if direction=="down" else a-1
+        changes=[]
+        for u,v,r in (slots if direction=="down" else reversed(slots)):
+            if direction=="down":
+                if v<=a: continue
+                if u>=cursor: break
+                x,y=cursor,cursor+v-u
+                cursor=y+1
+            else:
+                if u>=b: continue
+                if v<=cursor: break
+                x,y=cursor-(v-u),cursor
+                cursor=x-1
+            if r["completed_at"] or x<0 or y>=1440:
+                return None
+            changes.append((clock(x),clock(y),r["id"]))
+        return (a,b,changes)
+    # On the open side, prefer moving the new appointment alone, if it fits.
+    # On a genuinely obstructed side, keep the requested slot and push others.
+    choices={}
+    for direction in ("down","up"):
+        alone="move_"+direction
+        open_side=(all(x>=a for x,y,r in overlap) if direction=="up"
+                   else all(y<=b for x,y,r in overlap))
+        candidate=plan(alone) if open_side else None
+        if candidate is not None:
+            choices[alone]=candidate
         else:
-            if a>=minutes(end): continue
-            if b<=cursor: break
-            x,y=cursor-(b-a),cursor; cursor=x
-        if r["completed_at"]:
-            raise ScheduleConflict("לא ניתן להזיז משימה שכבר הושלמה בכיוון זה. בחר כיוון אחר או שנה את השעות.")
-        if x<0 or y>=1440:
-            raise ScheduleConflict("אין מספיק מקום להזזה בכיוון זה בתוך אותו יום. בחר כיוון אחר או שנה את השעות.")
-        changes.append((clock(x),clock(y),r["id"]))
+            candidate=plan(direction)
+            if candidate is not None: choices[direction]=candidate
+            else:
+                # A completed appointment or day boundary may forbid a push,
+                # but the new slot alone can still be placed on that side.
+                candidate=plan(alone)
+                if candidate is not None: choices[alone]=candidate
+    if push is None:
+        raise ScheduleConflict("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן באותו יום." if choices else
+            "שעות המשימה חופפות ואין מקום להזזה בתוך אותו יום. יש לשנות את השעות.",choices)
+    # Explicit push commands from compatible clients retain their meaning;
+    # a move-only command never moves any existing appointment.
+    result=plan(push)
+    if result is None:
+        raise ScheduleConflict("לא ניתן לבצע את ההזזה בכיוון זה בתוך אותו יום. יש לבחור אפשרות אחרת או לשנות את השעות.",choices)
+    x,y,changes=result
+    if confirm_past is False and day+"T"+clock(x) < now().strftime("%Y-%m-%dT%H:%M"):
+        raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
     c.executemany("UPDATE tasks SET start_time=?,end_time=? WHERE id=?",changes)
-    return start,end
+    return clock(x),clock(y)
 def snapshot(c,day):
     c.execute("""INSERT OR IGNORE INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,pos,category_pos)
       SELECT ?,t.id,t.title,k.name,k.id,t.priority,t.deadline,'pending',t.pos,k.pos FROM tasks t JOIN categories k ON k.id=t.category_id
@@ -997,7 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     safe_log("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
             return self.reply(result)
-        except ScheduleConflict as e: return self.reply({"error":str(e),"code":"schedule_conflict"},409)
+        except ScheduleConflict as e: return self.reply({"error":str(e),"code":"schedule_conflict","options":e.options},409)
         except SchedulePast as e: return self.reply({"error":str(e),"code":"schedule_past"},409)
         except CategoryInUse as e: return self.reply({"error":str(e),"code":"category_in_use","dates":e.days},409)
         except HistoryResetRequired as e: return self.reply({"error":str(e),"code":"history_reset_required"},409)

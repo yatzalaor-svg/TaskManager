@@ -1125,11 +1125,40 @@ def test_diary_push_and_past_confirmation():
             assert times()==before
             create("new","13:15","13:45",schedule_push="down")
             after=times()
-            assert after=={"past":("10:00","10:15"),"A":("13:45","14:15"),"B":("14:15","14:45"),"C":("14:45","15:15"),"new":("13:15","13:45")},after
+            assert after=={"past":("10:00","10:15"),"A":("13:46","14:16"),"B":("14:17","14:47"),"C":("14:48","15:18"),"new":("13:15","13:45")},after
             act("undo");assert times()==before
             create("new","13:15","13:45",schedule_push="up")
-            assert times()["A"]==("12:15","12:45") and times()["B"]==("12:45","13:15"),times()
+            assert times()["A"]==("12:13","12:43") and times()["B"]==("12:44","13:14"),times()
             act("undo");assert times()==before
+            # Screenshot regression: 19:21–21:40 hits only the end of the new slot.
+            act("category_add",name="Screenshot",diary=True)
+            oldcat=cat
+            cat=q("SELECT id FROM categories WHERE name='Screenshot'")[0]["id"]
+            create("morning","08:00","09:00",confirm_past=True)
+            create("short","21:37","21:40");create("last","21:41","22:00")
+            screenshot_before=times()
+            try:create("screenshot","19:21","21:40")
+            except api.ScheduleConflict as e: assert set(e.options)=={"down","move_up"},e.options
+            else: raise AssertionError("missing conflict")
+            create("screenshot","19:21","21:40",schedule_push="move_up")
+            assert times()==dict(screenshot_before,screenshot=("19:17","21:36")),times()
+            act("undo");assert times()==screenshot_before
+            create("screenshot","19:21","21:40",schedule_push="down")
+            assert times()=={"morning":("08:00","09:00"),"short":("21:41","21:44"),"last":("21:45","22:04"),"screenshot":("19:21","21:40")},times()
+            act("undo");assert times()==screenshot_before
+            # An isolated start-side overlap leaves a slot below.
+            create("isolated","15:00","15:15")
+            before_reverse=times()
+            try:create("reverse","15:10","15:30")
+            except api.ScheduleConflict as e: assert set(e.options)=={"up","move_down"},e.options
+            else: raise AssertionError("missing reverse conflict")
+            create("reverse","15:10","15:30",schedule_push="move_down")
+            assert times()==dict(before_reverse,reverse=("15:16","15:36")),times()
+            act("undo");assert times()==before_reverse
+            create("reverse","15:10","15:30",schedule_push="up")
+            assert times()["isolated"]==("14:54","15:09"),times()
+            act("undo");assert times()==before_reverse
+            cat=oldcat
             create("end","23:00","23:55")
             before=times()
             reject(api.ScheduleConflict,lambda:create("overflow","23:30","23:59",schedule_push="down"))
@@ -1146,7 +1175,7 @@ def test_diary_push_and_past_confirmation():
             assert times()==before
             use("a");create("new","13:45","14:15",schedule_push="down",deadline=day+"T23:59")
             expected=times()
-            assert expected["B"]==("14:15","14:45") and expected["C"]==("14:45","15:15"),expected
+            assert expected["B"]==("14:16","14:46") and expected["C"]==("14:47","15:17"),expected
             assert q("SELECT deadline FROM tasks WHERE title='new'")==[{"deadline":None}]
             sync_now();use("b");sync_now()
             assert times()==expected,(times(),expected)
