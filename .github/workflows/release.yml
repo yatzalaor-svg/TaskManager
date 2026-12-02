@@ -18,7 +18,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install cryptography
       - run: python test_sync.py
-      - run: python test_github_updates.py
+      - run: python test_github_updates.py --live
       - run: node --check app.js
   publish:
     needs: test
@@ -114,7 +114,8 @@ jobs:
             $state = $null
             for ($i=0; $i -lt 15; $i++) {
               try {
-                $state = Invoke-RestMethod 'http://127.0.0.1:8765/api/state' -TimeoutSec 2
+                $endpoint = Get-Content -LiteralPath (Join-Path $installRoot 'endpoint.json') -Raw | ConvertFrom-Json
+                $state = Invoke-RestMethod ("http://127.0.0.1:$($endpoint.port)/api/state") -Headers @{'X-TaskManager-Token'=$endpoint.token} -TimeoutSec 2
                 if ($state.version -eq $env:TM_VERSION) { break }
               } catch { Write-Host "Server not ready: $($_.Exception.Message)" }
               Start-Sleep -Seconds 1
