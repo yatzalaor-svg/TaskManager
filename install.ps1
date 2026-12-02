@@ -71,6 +71,23 @@ try {
   # Verify the package with the provisioned public key before replacing any controller.
   & $python -c "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); import updates; p=Path(sys.argv[1]); raw=(p/'release.zip').read_bytes(); updates.verify_signature(raw,(p/'release.zip.sig').read_bytes(),updates.trust(p)); updates.inspect_release(raw)" $source
   if ($LASTEXITCODE -ne 0) { throw 'אימות חתימת הגרסה או חבילת ההתקנה נכשל.' }
+  # Never ask an unauthenticated legacy listener to shut down: it may
+  # belong to a different Windows account. Require this account's old
+  # server/controller to have been closed before upgrading the protocol.
+  $oldCurrent = Join-Path $root 'current.json'
+  if (Test-Path -LiteralPath $oldCurrent) {
+    $oldVersion = (Get-Content -LiteralPath $oldCurrent -Raw | ConvertFrom-Json).version
+    if ([version]$oldVersion -lt [version]'6.0.0') {
+      $legacyServer = Join-Path $root "versions\$oldVersion\server.py"
+      $legacyController = Join-Path $root 'controller.pyw'
+      $processes = Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'"
+      foreach ($process in $processes) {
+        if ($process.CommandLine -and ($process.CommandLine.IndexOf($legacyServer,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or $process.CommandLine.IndexOf($legacyController,[StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+          throw 'לפני שדרוג מגרסה קודמת יש לסגור את התוכנה בחשבון זה באמצעות סיום פעולת התוכנה.'
+        }
+      }
+    }
+  }
   $oldTrust = Join-Path $root 'release-trust.json'
   if (Test-Path $oldTrust) {
     $old = Get-Content -LiteralPath $oldTrust -Raw | ConvertFrom-Json
@@ -81,21 +98,26 @@ try {
   }
   Copy-Item -LiteralPath (Join-Path $source 'release-trust.json') -Destination $root -Force
   # Stable controller protocol 1. Only this explicitly run installer may replace it.
-  foreach ($file in @('controller.pyw','updates.py','Start Task Manager.vbs','Stop Task Manager.vbs','Enable Start at Login.vbs','Disable Start at Login.vbs','Task Manager.url')) {
+  foreach ($file in @('controller.pyw','updates.py','Start Task Manager.vbs','Stop Task Manager.vbs','Enable Start at Login.vbs','Disable Start at Login.vbs')) {
     Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $root $file) -Force
   }
   $env:TASK_MANAGER_INSTALLER_HOST = '1'
   $proc=Start-Process -FilePath $pythonw -ArgumentList @((Quote (Join-Path $root 'controller.pyw')),'--install',(Quote (Join-Path $source 'release.zip'))) -PassThru
   $proc.WaitForExit()
   if ($proc.ExitCode -ne 0) { throw "Task Manager installation failed (exit $($proc.ExitCode)). See controller.log." }
+  $currentVersion = (Get-Content -LiteralPath (Join-Path $root 'current.json') -Raw | ConvertFrom-Json).version
+  $iconPath = Join-Path $root 'TaskManager.ico'
+  Copy-Item -LiteralPath (Join-Path $root "versions\$currentVersion\TaskManager.ico") -Destination $iconPath -Force
+  Remove-Item -LiteralPath (Join-Path $root 'Task Manager.url') -Force -ErrorAction SilentlyContinue
   $shell=New-Object -ComObject WScript.Shell
-  if ($DesktopMode -eq 'Enable') {
-    $desktop=$shell.SpecialFolders.Item('Desktop')
+  $desktop=$shell.SpecialFolders.Item('Desktop')
+  if ($DesktopMode -eq 'Enable' -or (Test-Path (Join-Path $desktop 'Task Manager.lnk'))) {
     $link=$shell.CreateShortcut((Join-Path $desktop 'Task Manager.lnk'))
     $link.TargetPath=Join-Path $env:SystemRoot 'System32\wscript.exe'
     $link.Arguments=Quote (Join-Path $root 'Start Task Manager.vbs')
     $link.WorkingDirectory=$root
     $link.Description='ניהול משימות'
+    $link.IconLocation=$iconPath + ',0'
     $link.Save()
   }
   $startup=$shell.SpecialFolders.Item('Startup')
@@ -108,11 +130,12 @@ try {
     $link.Arguments=(Quote (Join-Path $root 'Start Task Manager.vbs'))+' --background'
     $link.WorkingDirectory=$root
     $link.WindowStyle=7
+    $link.IconLocation=$iconPath + ',0'
     $link.Save()
   }
   Message 'ההתקנה הסתיימה בהצלחה.'
   if (-not $InstallerHost -and $env:TASK_MANAGER_NO_UI -ne '1') {
-    Start-Process 'http://127.0.0.1:8765/'
+    Start-Process -FilePath $pythonw -ArgumentList @((Quote (Join-Path $root 'controller.pyw')))
   }
 } catch {
   Write-Host $_

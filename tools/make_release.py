@@ -20,6 +20,6 @@ sig=key.sign(raw,padding.PKCS1v15(),hashes.SHA256())
 updates.verify_signature(raw,sig,trust)
 (out/"release.zip.sig").write_bytes(sig)
 (out/"release-trust.json").write_bytes(updates.jsonbytes(trust))
-for f in ("controller.pyw","updates.py","install.ps1","Start Task Manager.vbs","Stop Task Manager.vbs","Enable Start at Login.vbs","Disable Start at Login.vbs","Task Manager.url"):
+for f in ("controller.pyw","updates.py","install.ps1","Start Task Manager.vbs","Stop Task Manager.vbs","Enable Start at Login.vbs","Disable Start at Login.vbs"):
     shutil.copy2(ROOT/f,out/f)
 print("Verified release",v)

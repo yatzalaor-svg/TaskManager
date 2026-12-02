@@ -10,7 +10,7 @@ import uuid
 import secrets
 
 FORMAT = 1  # existing workspace manifest
-EVENT_FORMAT = 2  # old clients fail closed on field-merge packets
+EVENT_FORMAT = 3  # old clients fail closed on packets from diary-capable versions
 DEFAULT_CATEGORIES = ["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע","הוצאות קבלות"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -37,8 +37,14 @@ def uid(c,table):
         if not c.execute(f"SELECT 1 FROM {table} WHERE id=?",(x,)).fetchone() and not c.execute("SELECT 1 FROM sync_versions WHERE entity=?",(("task:" if table=="tasks" else "category:")+str(x),)).fetchone(): return x
 def records(c):
     out={}
-    for r in c.execute("SELECT * FROM categories"): out["category:"+str(r["id"])]=dict(r)
+    for r in c.execute("SELECT * FROM categories"):
+        row=dict(r)
+        if not row.get("diary"): row.pop("diary",None)
+        out["category:"+str(r["id"])]=row
     tasks={r["id"]:{"task":dict(r),"daily":[],"meta":None,"future":None} for r in c.execute("SELECT * FROM tasks")}
+    for bundle in tasks.values():
+        for field in ("start_time","end_time"):
+            if bundle["task"].get(field) is None: bundle["task"].pop(field,None)
     for r in c.execute("SELECT * FROM daily ORDER BY day,task_id"): tasks[r["task_id"]]["daily"].append(dict(r))
     for table,key in [("completion_meta","meta"),("completion_future","future")]:
         for r in c.execute("SELECT * FROM "+table): tasks[r["task_id"]][key]=dict(r)
@@ -92,8 +98,9 @@ def _flatten(entity, body):
     if body is None: return {}
     if entity.startswith("task:"):
         t=body["task"]
-        special={"planned","completed_at","deleted_at","reminder_at","reminder_token","category_id","pos"}
+        special={"planned","completed_at","deleted_at","reminder_at","reminder_token","category_id","pos","start_time","end_time"}
         fields={("field",k):v for k,v in t.items() if k not in special}
+        if t.get("start_time") is not None or t.get("end_time") is not None: fields[("schedule",)]=[t.get("start_time"),t.get("end_time")]
         fields[("location",)]=[t["category_id"],t["pos"]]
         fields[("reminder",)]=[t.get("reminder_at"),t.get("reminder_token")]
         fields[("planned",)]=t["planned"]
@@ -117,6 +124,7 @@ def _inflate(entity, fields):
     if entity.startswith("category:"): return {k[1]:v for k,v in fields.items()}
     if not entity.startswith("task:"): return fields.get(("value",))
     t={k[1]:v for k,v in fields.items() if k[0]=="field"}
+    if ("schedule",) in fields: t["start_time"],t["end_time"]=fields[("schedule",)]
     t["category_id"],t["pos"]=fields[("location",)]
     t["reminder_at"],t["reminder_token"]=fields[("reminder",)]
     t["planned"]=fields[("planned",)]
@@ -411,14 +419,14 @@ def materialize(c):
             old=c.execute("SELECT * FROM sync_versions WHERE entity=? AND body!='null' ORDER BY id DESC LIMIT 1",("category:"+str(k),)).fetchone()
             if not old: raise ValueError("קטגוריה של משימה טרם התקבלה")
             cats[k]=json.loads(old["body"])
-        if not t["completed_at"] and not t["deleted_at"] and cats[k]["deleted"]:
+        if not t["completed_at"] and not t["deleted_at"] and cats[k]["deleted"] and (not cats[k].get("diary") or t["planned"]>=dt.date.today().isoformat()):
             cats[k]=dict(cats[k],deleted=0)
     # Category snapshots can be replaced without violating foreign keys.
     for i,v in cats.items():
         if v is None: continue
         if v["id"]!=i: raise ValueError("מזהה קטגוריה לא תקין")
         if cur.get("category:"+str(i))==v: continue
-        c.execute("INSERT INTO categories(id,name,pos,deleted) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,pos=excluded.pos,deleted=excluded.deleted",(i,v["name"],v["pos"],v["deleted"]))
+        c.execute("INSERT INTO categories(id,name,pos,deleted,diary) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,pos=excluded.pos,deleted=excluded.deleted,diary=excluded.diary",(i,v["name"],v["pos"],v["deleted"],v.get("diary",0)))
     for i,v in ts.items():
         if cur.get("task:"+str(i))==v: continue
         for table in ("completion_meta","completion_future","daily"): c.execute("DELETE FROM "+table+" WHERE task_id=?",(i,))
@@ -453,6 +461,20 @@ def materialize(c):
                 c.execute("INSERT OR IGNORE INTO sounds VALUES (?,?,?)",(v["id"],v["name"],raw))
                 c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,v["id"]))
         else: raise ValueError("הגדרה לא מוכרת")
+    # Validate the combined schedule as well as individual imported tasks.
+    import re
+    previous={}
+    for r in c.execute("""SELECT t.*,k.diary FROM tasks t JOIN categories k ON k.id=t.category_id
+             WHERE k.diary=1 OR t.start_time IS NOT NULL OR t.end_time IS NOT NULL
+             ORDER BY t.category_id,t.planned,t.start_time,t.id"""):
+        a,b=r["start_time"],r["end_time"]
+        if not r["diary"] or not all(isinstance(x,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",x) for x in (a,b)) or a>=b:
+            raise ValueError("התקבלו שעות יומן לא תקינות בסנכרון.")
+        if r["deleted_at"]: continue
+        key=(r["category_id"],r["planned"])
+        if key in previous and a<previous[key][0]:
+            raise ValueError("נוצרה חפיפת שעות בין משימות יומן בסנכרון: "+previous[key][1]+" / "+r["title"]+". יש לשנות שעות באחד ממחשבי המקור ולסנכרן שוב.")
+        previous[key]=(b,r["title"])
     changed=cur!=records(c)
     if changed:
         # Old full-database Undo snapshots could overwrite imported changes.
@@ -560,7 +582,7 @@ def read_packets(p,marker,known):
         i=f.stem.removeprefix("tm-event-")
         if i in known: continue
         raw=f.read_bytes(); packet=json.loads(raw)
-        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
+        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
         packets.append((i,hashlib.sha256(raw).hexdigest(),packet["versions"]))
     if marker["seed"] not in known and not any(i==marker["seed"] for i,_,_ in packets):
         raise ValueError("נתוני הפתיחה טרם הגיעו לתיקייה; יש להמתין לסנכרון הקבצים")

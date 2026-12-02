@@ -124,14 +124,12 @@ def unit():
         assert u.config(p)["automatic"];u.save_config(p,False);assert not u.config(p)["automatic"]
     print("PASS: RSA signature, tampering, wrong key, mock GitHub, downgrade, safe staging, opt-out")
 def live():
-    with socket.socket() as sock:
-        if sock.connect_ex(("127.0.0.1",8765))==0:raise RuntimeError("Port 8765 in use")
     with tempfile.TemporaryDirectory() as d:
         p=Path(d);r=p/"install";r.mkdir();data=p/"data"
         for f in ("controller.pyw","updates.py"):shutil.copy2(HERE/f,r/f)
         k,t=key();u.atomic(r/"release-trust.json",u.jsonbytes(t))
         a=p/"release.zip";a.write_bytes(release(CURRENT))
-        env=os.environ.copy();env["TASK_MANAGER_DATA"]=str(data);env["BROWSER"]="/bin/false"
+        env=os.environ.copy();env["TASK_MANAGER_DATA"]=str(data);env["BROWSER"]="/bin/false";env["TASK_MANAGER_NO_UI"]="1"
         # Inject ONLY a test replacement for the network transport into the isolated controller.
         with (r/"updates.py").open("a",encoding="utf-8") as f:
             f.write("\ndef download(url,limit):\n    p=Path(__file__).resolve().parent/'mock'\n    return (p/('latest.json' if url.endswith('/releases/latest') else url.rsplit('/',1)[-1])).read_bytes()\n")
@@ -144,17 +142,46 @@ def live():
             if ok and x.returncode:raise AssertionError((r/"controller.log").read_text(encoding="utf-8"))
             if not ok:assert x.returncode
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        def get(path):
-            with opener.open("http://127.0.0.1:8765"+path,timeout=10) as x:return json.load(x)
-        def post(path,body,v):
-            req=urllib.request.Request("http://127.0.0.1:8765"+path,data=json.dumps(body).encode(),headers={"Content-Type":"application/json","X-TaskManager-Version":v})
+        def get(path,root=r,token=None):
+            e=u.read_json(root/"endpoint.json")
+            req=urllib.request.Request(f"http://127.0.0.1:{e['port']}"+path,headers={"X-TaskManager-Token":e["token"] if token is None else token})
             with opener.open(req,timeout=10) as x:return json.load(x)
+        def post(path,body,v,root=r,token=None):
+            e=u.read_json(root/"endpoint.json")
+            req=urllib.request.Request(f"http://127.0.0.1:{e['port']}"+path,data=json.dumps(body).encode(),headers={"Content-Type":"application/json","X-TaskManager-Version":v,"X-TaskManager-Token":e["token"] if token is None else token})
+            with opener.open(req,timeout=10) as x:return json.load(x)
+        r2=p/"install2";r2.mkdir();data2=p/"data2"
+        for f in ("controller.pyw","updates.py"): shutil.copy2(HERE/f,r2/f)
+        u.atomic(r2/"release-trust.json",u.jsonbytes(t))
+        u.save_config(r2,False)
+        def run2(*args):
+            env2=env.copy();env2["TASK_MANAGER_DATA"]=str(data2)
+            x=subprocess.run([sys.executable,str(r2/"controller.pyw"),*args],env=env2,timeout=70,capture_output=True)
+            if x.returncode: raise AssertionError((r2/"controller.log").read_text(encoding="utf-8"))
+        def denied(fn):
+            import urllib.error
+            try: fn()
+            except urllib.error.HTTPError as e: assert e.code==403,e
+            else: raise AssertionError("Unauthenticated request accepted")
         try:
             u.save_config(r,False)
             run("--install",str(a))
             s=get("/api/state");assert s["version"]==CURRENT
             post("/api/action",dict(action="task_add",title="keep-me",category_id=s["categories"][0]["id"],planned=s["today"],priority="normal",notes="",deadline=None,reminder_at=None,view_day=s["today"],sync_revision=0),CURRENT)
+            run2("--install",str(a))
+            e1=u.read_json(r/"endpoint.json");e2=u.read_json(r2/"endpoint.json")
+            assert e1["port"]!=e2["port"] and e1["token"]!=e2["token"]
+            assert not get("/api/state",r2)["tasks"]
+            denied(lambda:get("/api/state",r2,e1["token"]))
+            denied(lambda:get("/api/backup",r2,""))
+            denied(lambda:post("/api/shutdown",{},CURRENT,r2,e1["token"]))
+            s2=get("/api/state",r2)
+            post("/api/action",dict(action="task_add",title="other-account",category_id=s2["categories"][0]["id"],planned=s2["today"],priority="normal",notes="",deadline=None,reminder_at=None,view_day=s2["today"],sync_revision=0),CURRENT,r2)
+            assert [t["title"] for t in get("/api/state",r)["tasks"]]==["keep-me"]
+            assert [t["title"] for t in get("/api/state",r2)["tasks"]]==["other-account"]
             mock(NEXT);run("--check","--manual")
+            assert get("/api/version",r2)["version"]==CURRENT
+            assert get("/api/state",r2)["tasks"][0]["title"]=="other-account"
             assert get("/api/version")["version"]==NEXT
             assert any(t["title"]=="keep-me" for t in get("/api/state")["tasks"])
             assert list((data/"backups").glob("before-software-update-*.sqlite3"))
@@ -164,8 +191,12 @@ def live():
             assert any(t["title"]=="keep-me" for t in get("/api/state")["tasks"])
             assert u.read_json(r/"current.json")["version"]==NEXT
             assert u.read_json(r/"failed-update.json")["version"]==BAD
-            print("PASS: live local install, mocked GitHub update, preservation, backup, downgrade, rollback")
+            run2("--stop")
+            assert get("/api/version")["version"]==NEXT
+            print("PASS: two isolated local instances, token denial, independent stop/update, live local install, preservation, backup, downgrade, rollback")
         finally:
+            try:run2("--stop")
+            except Exception:pass
             try:run("--stop")
             except Exception:pass
 if __name__=="__main__":

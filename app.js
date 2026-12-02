@@ -1,5 +1,15 @@
  "use strict";
-const VERSION="5.9.0";
+const VERSION="6.0.0";
+let accessToken="";
+try{
+ const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
+ if(fromLaunch&&/^[0-9a-f]{64}$/.test(fromLaunch)){
+  accessToken=fromLaunch;
+  sessionStorage.setItem("tm-access",fromLaunch);
+  history.replaceState(null,"",location.pathname+location.search);
+ }else accessToken=sessionStorage.getItem("tm-access")||"";
+}catch{}
+const authHeaders=()=>({"X-TaskManager-Token":accessToken});
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
 const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){if(/(?:Ctrl|Alt|Shift)\s*\+/.test(title))b.dataset.hint=title;else b.title=title;b.setAttribute("aria-label",title)}return b};
@@ -23,7 +33,7 @@ function parseDate(v){const m=v.trim().match(/^(\d{1,2})[/.](\d{1,2})[/.](\d{4})
 function error(msg){$("error").textContent=msg||"";$("error").hidden=!msg}
 function toast(msg){$("toast").textContent=msg;$("toast").hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$("toast").hidden=true,2300)}
 async function request(url,body){
- const r=await fetch(url,body?{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json","X-TaskManager-Version":VERSION},body:JSON.stringify(body)}:{cache:"no-store"});
+ const r=await fetch(url,body?{method:"POST",cache:"no-store",headers:{...authHeaders(),"Content-Type":"application/json","X-TaskManager-Version":VERSION},body:JSON.stringify(body)}:{cache:"no-store",headers:authHeaders()});
  if(r.headers.get("X-TaskManager-Version")!==VERSION){
   if(!body&&r.headers.get("X-TaskManager-Version")&& !document.querySelector("dialog[open]"))location.replace(location.origin+"/");
   throw new Error("הגרסה השתנתה. סגור חלוניות פתוחות ורענן את הדף. שינוי שלא נשמר לא נרשם.");
@@ -80,16 +90,17 @@ requestAnimationFrame(scrollDrag);
 function clearMarks(){document.querySelectorAll(".drop-before,.drop-after,.drop-zone").forEach(x=>x.classList.remove("drop-before","drop-after","drop-zone"))}
 function clearDrag(){if(drag)drag.handle.classList.remove("dragging");drag=null;clearMarks()}
 function findDrop(node,y){if(!drag||!node)return null;if(drag.kind==="category"){const x=node.closest(".category");if(!x)return null;return {x,cat:Number(x.dataset.cat),after:y>x.getBoundingClientRect().top+x.getBoundingClientRect().height/2}}
-const t=node.closest(".task[data-task]");if(t)return {x:t,task:Number(t.dataset.task),cat:Number(t.closest(".category").dataset.cat),after:y>t.getBoundingClientRect().top+t.getBoundingClientRect().height/2};const k=node.closest(".category");return k?{x:k,cat:Number(k.dataset.cat),after:true}:null}
+if(S.categories.find(k=>k.id===Number(node.closest(".category")?.dataset.cat))?.diary)return null;const t=node.closest(".task[data-task]");if(t)return {x:t,task:Number(t.dataset.task),cat:Number(t.closest(".category").dataset.cat),after:y>t.getBoundingClientRect().top+t.getBoundingClientRect().height/2};const k=node.closest(".category");return k?{x:k,cat:Number(k.dataset.cat),after:true}:null}
 function markDrop(node,y){clearMarks();const hit=findDrop(node,y);if(hit)hit.x.classList.add(drag.kind==="task"&&!hit.task?"drop-zone":hit.after?"drop-after":"drop-before");return hit}
 function performDrop(hit){const d=drag;clearDrag();if(!d||!hit)return;if(d.kind==="category"){if(d.id===hit.cat)return;const ids=S.categories.map(c=>c.id).filter(id=>id!==d.id),i=ids.indexOf(hit.cat);ids.splice(i+(hit.after?1:0),0,d.id);action("category_order",{ids});return}
 if(d.id===hit.task)return;const ids=S.tasks.filter(t=>t.category_id===hit.cat&&t.id!==d.id).map(t=>t.id);const i=hit.task?ids.indexOf(hit.task)+(hit.after?1:0):ids.length;ids.splice(i,0,d.id);action("task_order",{id:d.id,category_id:hit.cat,day:viewDay,ids})}
-function handle(kind,id,priority=""){const x=el("span","drag "+(priority?"grip-"+priority:""));const dots=el("span","grip-dots");for(let i=0;i<(kind==="category"?4:6);i++)dots.append(el("i"));x.append(dots);x.setAttribute("aria-label","גרירה לשינוי סדר");x.title="גרירה לשינוי סדר";attachDrag(x,kind,id);return x}
+function handle(kind,id,priority="",disabled=false){const x=el("span","drag "+(priority?"grip-"+priority:""));const dots=el("span","grip-dots");for(let i=0;i<(kind==="category"?4:6);i++)dots.append(el("i"));x.append(dots);x.setAttribute("aria-label","גרירה לשינוי סדר");x.title="גרירה לשינוי סדר";if(disabled){x.classList.add("fixed-grip");x.title="סדר אוטומטי לפי השעות";x.setAttribute("aria-label",x.title)}else attachDrag(x,kind,id);return x}
 function renderWork(c){if(!S.categories.length){c.append(el("div","empty","אין קטגוריות. יש להוסיף קטגוריה כדי להתחיל."));return}const all=filtered(S.tasks);if(!canReorder())c.append(el("p","muted","כדי לשנות את סדר המשימות יש לבטל את החיפוש והסינון."));S.categories.forEach((k,i)=>{const box=el("section","category");box.dataset.cat=k.id;const head=el("div","category-head");const list=all.filter(t=>t.category_id===k.id);let up=btn("↑",()=>moveCategory(k.id,-1),"iconbtn","העלאת קטגוריה"),down=btn("↓",()=>moveCategory(k.id,1),"iconbtn","הורדת קטגוריה");up.disabled=i===0;down.disabled=i===S.categories.length-1;
 const ca=add(el("div","category-actions"),up,down,btn("עריכה",()=>openCat(k),"small"),rowIcon("remove",()=>{if(confirm("להסיר את הקטגוריה? קטגוריה עם משימות פעילות לא תוסר."))action("category_delete",{id:k.id})},"הסרת קטגוריה"));
-add(head,handle("category",k.id),el("h2","",k.name),btn("+",()=>openEditor(null,k.id),"category-add","הוספת משימה בקטגוריה"),el("span","count",`${list.length} ${k.name}`),ca);box.append(head);
+add(head,handle("category",k.id),el("h2","",k.name+(k.diary?" · יומן":"")),btn("+",()=>openEditor(null,k.id),"category-add","הוספת משימה בקטגוריה"),el("span","count",`${list.length} ${k.name}`),ca);box.append(head);
 const l=el("div","task-list");if(!list.length)l.append(el("div","empty","אין משימות בתאריך זה"));list.forEach((t,j)=>l.append(renderTask(t,j,list.length)));box.append(l);c.append(box)});}
 function treatTask(t,e){
+ if(t.diary&&(e.altKey||e.ctrlKey)){toast("משימת יומן אינה מועברת ליום אחר. לסימון נדרש המשך לחץ Shift.");return}
  if(e.altKey){
   const source=S.extended_day||S.today, min=shift(source,1)>S.today?shift(source,1):S.today;
   const defaultDay=shift(source,2)>min?shift(source,2):min;
@@ -158,17 +169,17 @@ function renderTask(t,j,len){
  add(main,title,meta,notes);
  const ac=el("div","actions");
  if(viewDay===S.today){
-  add(ac,btn(["treated","partial"].includes(t.status)?"ביטול טיפול":"טופל היום",e=>treatTask(t,e),"small treated","לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך (נשאר היום). Ctrl + לחיצה: נדרש המשך והעבר למחר. Alt + לחיצה: נדרש המשך והעבר לתאריך לבחירה."),btn("✓ הושלם",()=>completeNow(t),"small complete"));
+  add(ac,btn(["treated","partial"].includes(t.status)?"ביטול טיפול":"טופל היום",e=>treatTask(t,e),"small treated",t.diary?"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך. משימת יומן אינה עוברת ליום אחר.":"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך (נשאר היום). Ctrl + לחיצה: נדרש המשך והעבר למחר. Alt + לחיצה: נדרש המשך והעבר לתאריך לבחירה."),btn("✓ הושלם",()=>completeNow(t),"small complete"));
  }
  let up=btn("↑",()=>moveTask(t,-1),"iconbtn","העלאת משימה"),down=btn("↓",()=>moveTask(t,1),"iconbtn","הורדת משימה");
- up.disabled=!canReorder()||j===0;down.disabled=!canReorder()||j===len-1;
+ up.disabled=!!t.diary||!canReorder()||j===0;down.disabled=!!t.diary||!canReorder()||j===len-1;
  add(ac,rowIcon("duplicate",()=>openDuplicate(t),"שכפל משימה"),up,down,btn("עריכה",()=>openEditor(t),"small"),rowIcon("remove",e=>action(e.ctrlKey?"purge_task":"task_delete",{id:t.id,from_work:true}),t.priority==="waiting"?"הסרה רגילה: ללא רישום אם לא טופלה; אחרת כמו משימה רגילה. Ctrl + לחיצה: מחיקה לצמיתות":"הסרה רגילה: שמירה ביומן. Ctrl + לחיצה: מחיקה לצמיתות מכל הימים ומהארכיון"));
- return add(row,handle("task",t.id,t.priority),main,ac)
+ return add(row,handle("task",t.id,t.priority,!!t.diary),main,t.diary?el("span","schedule-time",`${t.start_time} – ${t.end_time}`):null,ac)
 }
 function purgeButton(id){return btn("×",()=>action("purge_task",{id}),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון (לא ניתן לבטל)")}
 function historyRow(t){
  const r=el("div","history-row journal-row history-"+(Object.hasOwn(statuses,t.status)?t.status:"pending"));
- const m=add(el("div","journal-main"),el("span","task-title",t.title),el("span","muted",priorities[t.priority]));
+ const m=add(el("div","journal-main"),el("span","task-title",t.title),el("span","muted",priorities[t.priority]),t.start_time?el("span","schedule-time",`${t.start_time} – ${t.end_time}`):null);
  m.firstChild.title=t.title;
  const side=add(el("div","journal-status"),statusNode(t),t.event_at?el("span","muted","שעה: "+t.event_at.slice(11,16)):null);
  const remove=purgeButton(t.task_id);
@@ -333,15 +344,21 @@ $("dateBack").onclick=()=>setDateSelection(shift($("dateNative").value||calendar
 $("dateManual").oninput=()=>{const d=parseDate($("dateManual").value);$("dateNative").value=d||"";$("datePreview").textContent=d?fmt(d,true):"";$("dateError").textContent="";if(d){calendarCursor=d;showCalendar()}};
 $("dateForm").onsubmit=e=>{e.preventDefault();const d=parseDate($("dateManual").value);if(!dateAllowed(d)){$("dateError").textContent="יש להזין תאריך תקין בטווח המותר";return}const cb=dateCallback;$("dateDialog").close();cb(d)};
 function editDates(){$("plannedButton").textContent=fmt(planned,true);$("deadlineButton").textContent=deadline?fmt(deadline,true):"ללא מועד סיום";$("reminderButton").textContent=reminder?fmt(reminder,true):"ללא תזכורת"}
-function openEditor(t=null,cat=null){if(!S)return;if(!S.categories.length){openCat();return}editTask=t;const s=$("taskCat");s.replaceChildren();S.categories.forEach(k=>{const o=el("option","",k.name);o.value=k.id;s.append(o)});s.value=t?t.category_id:cat||S.categories[0].id;$("editTitle").textContent=t?"עריכת משימה":"משימה חדשה";$("taskTitle").value=t?.title||"";$("taskPriority").value=t?.priority||"normal";$("taskNotes").value=t?.notes||"";planned=t?.planned||viewDay;deadline=t?.deadline?.slice(0,10)||"";$("deadlineTime").value=t?.deadline?.slice(11,16)||"23:59";reminder=t?.reminder_at?.slice(0,10)||"";$("reminderTime").value=t?.reminder_at?.slice(11,16)||"09:00";editDates();$("editor").showModal();$("taskTitle").focus()}
+function updateScheduleFields(){
+ const diary=!!S.categories.find(k=>k.id===Number($("taskCat").value))?.diary;
+ $("scheduleFields").hidden=!diary;
+ for(const id of ["startTime","endTime"]){$(id).required=diary;$(id).disabled=!diary}
+}
+$("taskCat").onchange=updateScheduleFields;
+function openEditor(t=null,cat=null){if(!S)return;if(!S.categories.length){openCat();return}editTask=t;const s=$("taskCat");s.replaceChildren();S.categories.forEach(k=>{if(t&&k.id!==t.category_id&&(t.diary||k.diary))return;const o=el("option","",k.name);o.value=k.id;s.append(o)});s.value=t?t.category_id:cat||S.categories[0].id;$("editTitle").textContent=t?"עריכת משימה":"משימה חדשה";$("taskTitle").value=t?.title||"";$("taskPriority").value=t?.priority||"normal";$("taskNotes").value=t?.notes||"";planned=t?.planned||viewDay;deadline=t?.deadline?.slice(0,10)||"";$("deadlineTime").value=t?.deadline?.slice(11,16)||"23:59";reminder=t?.reminder_at?.slice(0,10)||"";$("reminderTime").value=t?.reminder_at?.slice(11,16)||"09:00";$("startTime").value=t?.start_time||"";$("endTime").value=t?.end_time||"";updateScheduleFields();editDates();$("editor").showModal();$("taskTitle").focus()}
 $("plannedButton").onclick=()=>openDate(planned,d=>{planned=d;editDates()},S.today);
 $("deadlineButton").onclick=()=>openDate(deadline||planned,d=>{deadline=d;editDates()});
 $("reminderButton").onclick=()=>openDate(reminder||planned,d=>{reminder=d;editDates()});
 $("clearReminder").onclick=()=>{reminder="";editDates()};
 $("clearDeadline").onclick=()=>{deadline="";editDates()};
-$("editForm").onsubmit=e=>{e.preventDefault();action(editTask?"task_edit":"task_add",{id:editTask?.id,category_id:Number($("taskCat").value),title:$("taskTitle").value,priority:$("taskPriority").value,notes:$("taskNotes").value,planned,deadline:deadline?deadline+"T"+($("deadlineTime").value||"23:59"):null,reminder_at:reminder?reminder+"T"+($("reminderTime").value||"09:00"):null},planned,"editor")};
-function openCat(k=null){catId=k?.id||null;$("catHeading").textContent=k?"עריכת קטגוריה":"קטגוריה חדשה";$("catName").value=k?.name||"";$("categoryDialog").showModal();$("catName").focus()}
-$("categoryForm").onsubmit=e=>{e.preventDefault();action(catId?"category_edit":"category_add",{id:catId,name:$("catName").value},viewDay,"categoryDialog")};
+$("editForm").onsubmit=e=>{e.preventDefault();action(editTask?"task_edit":"task_add",{id:editTask?.id,category_id:Number($("taskCat").value),title:$("taskTitle").value,priority:$("taskPriority").value,notes:$("taskNotes").value,planned,start_time:$("startTime").disabled?null:$("startTime").value,end_time:$("endTime").disabled?null:$("endTime").value,deadline:deadline?deadline+"T"+($("deadlineTime").value||"23:59"):null,reminder_at:reminder?reminder+"T"+($("reminderTime").value||"09:00"):null},planned,"editor")};
+function openCat(k=null){catId=k?.id||null;$("catHeading").textContent=k?"עריכת קטגוריה":"קטגוריה חדשה";$("catName").value=k?.name||"";$("catDiary").checked=!!k?.diary;$("catDiary").disabled=!!k;$("categoryDialog").showModal();$("catName").focus()}
+$("categoryForm").onsubmit=e=>{e.preventDefault();action(catId?"category_edit":"category_add",{id:catId,name:$("catName").value,diary:$("catDiary").checked},viewDay,"categoryDialog")};
 $("settingsBtn").onclick=()=>{
  if(!S)return;$("nearHours").value=S.near_hours;soundChanges={};
  $("reminderStatus").textContent=S.reminder_status; $("syncSummary").textContent=syncMessage(S.sync);
@@ -450,12 +467,12 @@ async function pollUpdate(){
  if(updateInFlight){scheduleUpdatePoll();return}
  updateInFlight=true;
  try{
-  const r=await fetch("/api/version",{cache:"no-store"});
+  const r=await fetch("/api/version",{cache:"no-store",headers:authHeaders()});
   if(!r.ok)throw new Error("server unavailable");
   const v=await r.json();
   if(v.application!=="TaskManager")throw new Error("server unavailable");
   updateNewVersion=v.version!==VERSION;
-  const sr=await fetch("/api/update",{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json","X-TaskManager-Version":v.version},body:JSON.stringify({op:"status"})});
+  const sr=await fetch("/api/update",{method:"POST",cache:"no-store",headers:{...authHeaders(),"Content-Type":"application/json","X-TaskManager-Version":v.version},body:JSON.stringify({op:"status"})});
   if(!sr.ok)throw new Error("status unavailable");
   const x=await sr.json();
   $("updateVersion").textContent=v.version;
@@ -538,3 +555,14 @@ document.addEventListener("pointerout",e=>{if(hintTarget&&!hintTarget.contains(e
 document.addEventListener("pointerdown",hideModifierHint);
 document.addEventListener("scroll",hideModifierHint,true);
 window.addEventListener("resize",hideModifierHint);
+
+$("downloadBackup").onclick=async e=>{
+ e.preventDefault();
+ try{
+  const response=await fetch("/api/backup",{headers:authHeaders(),cache:"no-store"});
+  if(!response.ok)throw new Error("לא ניתן להוריד גיבוי");
+  const objectURL=URL.createObjectURL(await response.blob());
+  const a=document.createElement("a");a.href=objectURL;a.download="tasks-"+(S?.calendar_today||"backup")+".sqlite3";
+  a.click();setTimeout(()=>URL.revokeObjectURL(objectURL),60000);
+ }catch(e){error(e.message)}
+};

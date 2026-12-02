@@ -249,3 +249,11 @@ main{max-width:1440px;padding:12px 14px}
 .task-history-entry{justify-content:initial;gap:12px;padding:7px 12px}
 .task-history-date{flex:1;min-width:0}
 #modifierHint{position:fixed;z-index:1000;max-width:min(620px,calc(100vw - 16px));background:#fff;color:#263746;border:1px solid #aebdca;border-radius:5px;box-shadow:0 2px 8px #0002;padding:6px 9px;font-size:12px;pointer-events:none;white-space:normal}
+
+/* A scheduled range stays on the task's existing single line, immediately
+   to the right of the action controls in the RTL layout. */
+.schedule-time{direction:ltr;unicode-bidi:isolate;white-space:nowrap;flex:none;font-size:13px;font-variant-numeric:tabular-nums;color:#145c50;font-weight:600}
+.fixed-grip,.fixed-grip:active{cursor:default;touch-action:auto}
+#scheduleFields{grid-column:1/-1;grid-template-columns:1fr 1fr}
+#categoryDialog label.diary-checkbox{flex-direction:row;align-items:center;gap:7px}
+#categoryDialog label.diary-checkbox input{width:auto;margin:0}

@@ -3,10 +3,10 @@ import base64, contextlib, hashlib, hmac, io, json, os, re, secrets, tempfile, u
 from pathlib import Path
 
 MAX = 20 * 1024 * 1024
-PROTOCOL = 1
+PROTOCOL = 2
 # Future compatible packages must preserve the data schema and this controller protocol.
 FILES = {"version.json","server.py","sync_engine.py","reminders.py","choose_folder.pyw",
-         "launcher.pyw","updates.py","app.js","index.html","style.css","README_HE.md","test_sync.py"}
+         "launcher.pyw","updates.py","app.js","index.html","style.css","README_HE.md","test_sync.py","favicon.ico","TaskManager.ico"}
 def version_tuple(v):
     if not isinstance(v,str) or not re.fullmatch(r"(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})",v):
         raise ValueError("Invalid version")

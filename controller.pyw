@@ -2,10 +2,23 @@
 import argparse, contextlib, datetime, json, os, socket, sqlite3, subprocess, sys, time, traceback, urllib.request, webbrowser
 from pathlib import Path
 import updates
+import secrets
+import re
 
 ROOT=Path(__file__).resolve().parent
 DATA=Path(os.environ.get("TASK_MANAGER_DATA",str(Path.home()/"TaskManagerData"))).expanduser().resolve()
-URL="http://127.0.0.1:8765"
+def endpoint():
+    e=updates.read_json(ROOT/"endpoint.json",{}) or {}
+    if type(e.get("port")) is not int or not 1<=e["port"]<=65535 or not isinstance(e.get("token"),str) or not re.fullmatch(r"[0-9a-f]{64}",e["token"]):
+        return None
+    return e
+def url(e): return f"http://127.0.0.1:{e['port']}"
+def request(path,data=None,version=None,e=None):
+    e=e or endpoint()
+    if not e: raise RuntimeError("לא נמצאה כתובת התוכנה")
+    headers={"X-TaskManager-Token":e["token"]}
+    if data is not None: headers.update({"Content-Type":"application/json","X-TaskManager-Version":version})
+    return urllib.request.Request(url(e)+path,data=data,headers=headers)
 OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 FLAGS=getattr(subprocess,"CREATE_NO_WINDOW",0)
 def notify(text):
@@ -33,25 +46,28 @@ def locked():
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
             try: yield
             finally: fcntl.flock(f,fcntl.LOCK_UN)
-def port_busy():
+def port_busy(port):
     try:
-        with socket.create_connection(("127.0.0.1",8765),timeout=.5): return True
+        with socket.create_connection(("127.0.0.1",port),timeout=.5): return True
     except OSError: return False
 def running():
-    if not port_busy(): return None
+    e=endpoint()
+    if not e: return None
     try:
-        with OPENER.open(URL+"/api/version",timeout=2) as f: j=json.load(f)
+        with OPENER.open(request("/api/version",e=e),timeout=2) as f: j=json.load(f)
         if j.get("application")=="TaskManager":
             updates.version_tuple(j["version"]); return j["version"]
     except Exception: pass
-    return "unknown"
+    return None
 def stop(v):
     if v is None: return
-    if v=="unknown": raise RuntimeError("הכתובת תפוסה בידי תהליך לא מזוהה. לא יבוצע עדכון.")
-    req=urllib.request.Request(URL+"/api/shutdown",data=b"{}",headers={"Content-Type":"application/json","X-TaskManager-Version":v},method="POST")
-    with OPENER.open(req,timeout=8) as f: json.load(f)
+    e=endpoint()
+    if not e: return
+    with OPENER.open(request("/api/shutdown",b"{}",v,e),timeout=8) as f: json.load(f)
     for _ in range(100):
-        if not port_busy(): return
+        if running() is None:
+            # Prefer to reuse this port for already open tabs.
+            if not port_busy(e["port"]): return
         time.sleep(.2)
     raise RuntimeError("השרת הקודם לא נסגר. לא הופעלה גרסה נוספת.")
 def current():
@@ -76,21 +92,24 @@ def backup():
         target.unlink(missing_ok=True); raise
 def start(v,skip_update=False):
     if not v: raise RuntimeError("לא נמצאה גרסה מותקנת")
+    if updates.version_tuple(v)<(6,0,0): raise RuntimeError("יש להשלים התקנה באמצעות המתקין החדש.")
     if running()==v: return
-    if port_busy(): raise RuntimeError("הכתובת תפוסה")
+    e=endpoint()
+    port=e["port"] if e and not port_busy(e["port"]) else 0
+    token=e["token"] if e else secrets.token_hex(32)
     dest=ROOT/"versions"/v
-    env=os.environ.copy(); env["TASK_MANAGER_INSTALL_ROOT"]=str(ROOT); env["TASK_MANAGER_DATA"]=str(DATA)
+    env=os.environ.copy(); env["TASK_MANAGER_INSTALL_ROOT"]=str(ROOT); env["TASK_MANAGER_DATA"]=str(DATA); env["TASK_MANAGER_ACCESS_TOKEN"]=token
     if skip_update: env["TASK_MANAGER_SKIP_STARTUP_UPDATE"]="1"
     DATA.mkdir(parents=True,exist_ok=True)
     with (DATA/"server.log").open("ab") as log:
-        proc=subprocess.Popen([sys.executable,str(dest/"server.py"),"--no-browser"],cwd=dest,env=env,
+        proc=subprocess.Popen([sys.executable,str(dest/"server.py"),"--no-browser","--port",str(port)],cwd=dest,env=env,
                               stdin=subprocess.DEVNULL,stdout=log,stderr=log,creationflags=FLAGS)
     for _ in range(150):
         if proc.poll() is not None: break
         if running()==v:
             # Verify both application version and database-backed state.
             try:
-                with OPENER.open(URL+"/api/state",timeout=4) as f: state=json.load(f)
+                with OPENER.open(request("/api/state"),timeout=4) as f: state=json.load(f)
                 if state.get("version")==v: return
             except Exception: pass
         time.sleep(.2)
@@ -123,12 +142,13 @@ def activate(raw,automatic=False):
     except Exception:
         try:
             if running()==v: stop(v)
-            if old and old!=v: start(old,skip_update=True)
+            if old and old!=v and updates.version_tuple(old)>=(6,0,0): start(old,skip_update=True)
         except Exception: traceback.print_exc()
         raise
     return v
 def open_ui():
-    if os.environ.get("TASK_MANAGER_NO_UI")!="1": webbrowser.open(URL+"/")
+    e=endpoint()
+    if os.environ.get("TASK_MANAGER_NO_UI")!="1" and e: webbrowser.open(url(e)+"/#access="+e["token"])
 def run(args):
     with locked():
         if args.install:

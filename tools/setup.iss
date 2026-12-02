@@ -10,6 +10,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
 OutputBaseFilename=TaskManager-Setup
+SetupIconFile=..\TaskManager.ico
 Compression=lzma2
 SolidCompression=yes
 DisableWelcomePage=no
@@ -31,7 +32,6 @@ Source: "..\dist\release-trust.json"; DestDir: "{tmp}\tmsetup"; Flags: ignorever
 Source: "..\dist\*.pyw"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\updates.py"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\*.vbs"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
-Source: "..\dist\*.url"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\install.ps1"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\python-3.13.11-amd64.exe"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\python-runtime.sha256"; DestDir: "{tmp}\tmsetup"; Flags: ignoreversion deleteafterinstall
@@ -75,6 +75,6 @@ begin
       MessageBoxW(WizardForm.Handle, 'גרסה {#AppVer} הותקנה בהצלחה.', 'ניהול משימות', $001D0040);
   end;
   if (CurStep = ssDone) and (not InstallFailed) and (GetEnv('TASK_MANAGER_NO_UI') <> '1') and (not WizardSilent) then begin
-    ShellExec('open', 'http://127.0.0.1:8765/', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+    Exec(ExpandConstant('{sys}\wscript.exe'), '"' + ExpandConstant('{localappdata}\TaskManager\Start Task Manager.vbs') + '"', '', SW_HIDE, ewNoWait, ResultCode);
   end;
 end;

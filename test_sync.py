@@ -485,10 +485,10 @@ def test_waiting_priority():
             # Build a real pre-upgrade schema, including linked data and undo.
             api.DATA=base/"a";api.DATA.mkdir();api.DB=api.DATA/"tasks.sqlite3"
             with contextlib.closing(sqlite3.connect(api.DB)) as c,c:
-                c.executescript(api.SCHEMA.replace(",'waiting'",""))
+                c.executescript(api.SCHEMA.replace(",'waiting'","").replace(", diary INTEGER NOT NULL DEFAULT 0 CHECK(diary IN (0,1))","").replace(", start_time TEXT, end_time TEXT",""))
                 c.execute("INSERT INTO settings VALUES ('last_day',?),('near_hours','24')",(api.today(),))
-                c.execute("INSERT INTO categories VALUES (1,'old',0,0)")
-                c.execute("INSERT INTO tasks VALUES (1,1,'old','notes','normal',?,NULL,0,?,NULL,NULL)",(api.today(),api.stamp()))
+                c.execute("INSERT INTO categories(id,name,pos,deleted) VALUES (1,'old',0,0)")
+                c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,completed_at,deleted_at) VALUES (1,1,'old','notes','normal',?,NULL,0,?,NULL,NULL)",(api.today(),api.stamp()))
                 api.snapshot(c,api.today())
             use("a")
             assert q("SELECT title,notes FROM tasks WHERE id=1")==[{"title":"old","notes":"notes"}]
@@ -723,6 +723,88 @@ def test_treatment_modes():
             api.DATA,api.DB,api.today,api.now=original
     print("PASS: legacy status migration, partial/continuation, sync, undo, waiting and retrospective archive completion.")
 
+
+def test_diary_categories():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp);share=base/"shared";share.mkdir()
+        clock=[dt.date(2030,1,10)]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+        def reject(fn):
+            try: fn()
+            except ValueError: return
+            raise AssertionError("Invalid diary action accepted")
+        def payload(title,start,end,day=None,category_id=None,**kw):
+            return dict(title=title,start_time=start,end_time=end,category_id=cat if category_id is None else category_id,planned=day or api.today(),priority=kw.get("priority","normal"),notes="")
+        def add(title,start,end,**kw):
+            act("task_add",**payload(title,start,end,**kw))
+            return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
+        def configure(create=False):
+            result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+            assert not result["error"],result
+        def sync_now(ok=True):
+            result=api.sync_request({"op":"now"})
+            assert bool(result["error"])!=ok,result
+            return result
+        def roll():
+            with contextlib.closing(api.connect()) as c,c:api.rollover(c);api.sync_capture(c)
+        def state():
+            with contextlib.closing(api.connect()) as c:return api.read_state(c,api.today())
+        try:
+            use("a");act("category_add",name="Diary",diary=True)
+            cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+            late=add("late","14:00","15:00",priority="waiting")
+            early=add("early","08:00","09:00")
+            next_one=add("next","09:00","10:00")
+            ordinary=add("ordinary",None,None,category_id=1)
+            assert [r["id"] for r in state()["tasks"] if r["category_id"]==cat]==[early,next_one,late]
+            for start,end in [("08:59","09:30"),("07:00","09:30"),("09:00","09:00"),("10:00","09:00"),("", "12:00"),("24:00","25:00")]:
+                reject(lambda:add("invalid",start,end))
+            reject(lambda:act("task_edit",id=early,**payload("early","08:30","09:30")))
+            reject(lambda:act("task_edit",id=early,**payload("early",None,None,category_id=1)))
+            reject(lambda:act("task_order",id=early,category_id=cat,day=api.today(),ids=[early,next_one,late]))
+            reject(lambda:act("task_order",id=ordinary,category_id=cat,day=api.today(),ids=[early,next_one,late,ordinary]))
+            reject(lambda:act("treated_next",id=early))
+            act("treated_partial",id=early);act("complete",id=next_one)
+            reject(lambda:add("completed overlap","09:15","09:30"))
+            d0=api.today();configure(True);use("b");configure()
+            assert len([r for r in state()["tasks"] if r["category_id"]==cat])==2
+            clock[0]+=dt.timedelta(days=1);roll()
+            assert [r["id"] for r in state()["tasks"]]==[ordinary]
+            assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(late,d0))==[{"status":"pending"}]
+            assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(early,d0))==[{"status":"partial"}]
+            assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(next_one,d0))==[{"status":"completed"}]
+            assert not q("SELECT 1 FROM daily WHERE day=? AND category_id=?",(api.today(),cat))
+            act("extended_day",day=d0);assert {r["id"] for r in state()["tasks"] if r["category_id"]==cat}=={early,late}
+            act("treated",id=late);act("extended_day",day=None)
+            sync_now();use("a");sync_now()
+            assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(late,d0))==[{"status":"treated"}]
+            assert q("SELECT planned FROM tasks WHERE id=?",(early,))==[{"planned":d0}]
+            # Concurrent overlapping creations are rejected transactionally, with
+            # both originals retained. Resolve by editing the time on its origin.
+            one=add("one","11:00","12:00")
+            use("b");two=add("two","11:30","12:30");sync_now()
+            use("a");result=sync_now(False);assert "חפיפת" in result["error"],result
+            assert q("SELECT title FROM tasks WHERE id=?",(one,))==[{"title":"one"}]
+            assert not q("SELECT 1 FROM tasks WHERE id=?",(two,))
+            act("task_edit",id=one,**payload("one","10:00","11:00"))
+            sync_now();use("b");sync_now()
+            assert q("SELECT start_time FROM tasks WHERE id=?",(one,))==[{"start_time":"10:00"}]
+            assert q("SELECT start_time FROM tasks WHERE id=?",(two,))==[{"start_time":"11:30"}]
+            assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
+            assert not q("PRAGMA foreign_key_check")
+        finally:api.DATA,api.DB,api.today,api.now=original
+    print("PASS: diary order, required times, overlap checks, treatment, extended day, no carryover, sync and transactional overlap recovery.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -734,3 +816,5 @@ if __name__=="__main__":
     test_historical_titles()
 
     test_treatment_modes()
+
+    test_diary_categories()
