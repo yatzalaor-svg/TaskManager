@@ -228,3 +228,8 @@ main{max-width:1440px;padding:12px 14px}
 #priorityChoices{display:grid;gap:5px}
 #priorityChoices .priority-option{font-size:13px;padding:4px 8px;color:var(--priority-color);text-align:right}
 #priorityChoices .selected{background:#e7eef0;border-color:var(--priority-color);box-shadow:inset -3px 0 var(--priority-color);font-weight:700}
+
+/* Archive creation metadata and journal status filter (5.8.2). */
+.toolbar #journalStatusFilter{flex:0 0 auto;max-width:100%}
+.archive-main .archive-created{flex:0 0 auto;unicode-bidi:isolate}
+.archive-row>div.archive-main{min-width:440px}

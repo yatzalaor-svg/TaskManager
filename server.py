@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.8.1"
+VERSION = "5.8.2"
 import sync_engine as sync
 import updates
 import subprocess
@@ -204,6 +204,15 @@ def rollover(c):
 def sync_capture(c,automatic=True):
     if sync.get(c,"workspace") and not sync.get(c,"joining"): sync.capture(c,automatic)
 def rows(c,sql,args=()): return [dict(r) for r in c.execute(sql,args)]
+def journal_rows(c,day):
+    # Preserve historical status and metadata, while displaying the canonical
+    # task title by ID (including after sync, undo, or restoration).
+    result=rows(c,"""SELECT d.*,t.title AS current_title FROM daily d
+        JOIN tasks t ON t.id=d.task_id WHERE d.day=?
+        ORDER BY d.category_pos,d.pos,d.task_id""",(day,))
+    for r in result: r["title"]=r.pop("current_title")
+    return result
+
 def read_state(c,day):
     day=dayval(day)
     td=operating_day(c)
@@ -216,12 +225,12 @@ def read_state(c,day):
             old=c.execute("SELECT status FROM daily WHERE day=? AND task_id=?",(pin,t["id"])).fetchone()
             t["status"]=old[0] if old and old[0] in ("pending","treated") else "pending"
             t["registered_for_action"]=bool(old)
-    daily=rows(c,"SELECT * FROM daily WHERE day=? ORDER BY category_pos,pos,task_id",(day,))
+    daily=journal_rows(c,day)
     archive=rows(c,"""SELECT t.*,COALESCE(d.category_name,k.name) category_name FROM tasks t JOIN categories k ON k.id=t.category_id
       LEFT JOIN daily d ON d.task_id=t.id AND d.day=substr(t.completed_at,1,10) AND d.status='completed' WHERE t.completed_at IS NOT NULL ORDER BY t.completed_at DESC,t.id DESC""")
     days=rows(c,"""SELECT day, COUNT(*) total,SUM(status='treated') treated,SUM(status='completed') completed,
       SUM(status='pending') pending FROM daily GROUP BY day ORDER BY day DESC""")
-    return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=rows(c,"SELECT * FROM daily WHERE day=?",(pin,)) if pin else daily,server_now=stamp(),day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
+    return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=journal_rows(c,pin) if pin else daily,server_now=stamp(),day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
 
 # User actions are atomic; snapshots exclude immutable sound blobs and delivered reminders.
 UNDO_TABLES=("settings","categories","tasks","daily","completion_meta","completion_future")

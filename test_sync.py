@@ -569,6 +569,79 @@ def test_waiting_priority():
             api.DATA,api.DB,api.today,api.now=original
     print("PASS: waiting schema migration, quick priority and undo, midnight merge, waiting deletion, actual treatments and extended completion.")
 
+def test_historical_titles():
+    """Task identity, not the historical snapshot title, controls display."""
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp); share=base/"shared"; share.mkdir()
+        clock=[dt.date(2030,1,10)]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30,45))
+        def use(name):
+            api.DATA=base/name; api.DB=api.DATA/"tasks.sqlite3"; api.init()
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c); api.sync_capture(c)
+                api.dispatch(c,dict(action=a,**kw)); api.sync_capture(c,False)
+        def state(day):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c); api.sync_capture(c)
+                return api.read_state(c,day)
+        def config(create=False):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def sync_now():
+            x=api.sync_request({"op":"now"})
+            assert not x["error"] and not x["conflicts"],x
+        def historical(day,ident):
+            return next(r for r in state(day)["daily"] if r["task_id"]==ident)
+        def rename(ident,title):
+            act("task_edit",id=ident,category_id=1,title=title,notes="",priority="normal",planned=api.today())
+        d0="2030-01-10"; d1="2030-01-11"; d2="2030-01-12"
+        try:
+            use("a")
+            act("task_add",category_id=1,title="original",notes="",priority="normal",planned=d0)
+            task=state(d0)["tasks"][0]; ident=task["id"]; created=task["created"]
+            assert created==d0+"T12:30:45"
+            act("task_duplicate",id=ident,source_planned=d0,planned=d1)
+            duplicate=state(d1)["tasks"][0]["id"]
+            assert duplicate!=ident
+            act("treated",id=ident)
+            config(True); use("b"); config()
+            clock[0]+=dt.timedelta(days=1)
+            use("a"); state(d1); rename(ident,"renamed")
+            assert historical(d0,ident)["title"]=="renamed"
+            assert historical(d0,ident)["status"]=="treated"
+            assert historical(d1,duplicate)["title"]=="original"
+            act("undo")
+            assert historical(d0,ident)["title"]=="original"
+            rename(ident,"final name")
+            # An offline treatment on another device still carries the old
+            # title in its journal snapshot. The canonical rename must win.
+            use("b"); act("treated",id=ident); sync_now()
+            use("a"); sync_now()
+            use("b"); sync_now()
+            for name in ("a","b"):
+                use(name)
+                for day in (d0,d1):
+                    r=historical(day,ident)
+                    assert r["title"]=="final name" and r["status"]=="treated",(name,day,r)
+                assert historical(d1,duplicate)["title"]=="original"
+            clock[0]+=dt.timedelta(days=1)
+            use("a"); act("complete",id=ident); sync_now()
+            use("b"); sync_now()
+            for name in ("a","b"):
+                use(name)
+                r=next(r for r in state(d2)["archive"] if r["id"]==ident)
+                assert r["created"]==created and r["title"]=="final name"
+                assert historical(d2,ident)["status"]=="completed"
+                assert historical(d0,ident)["title"]=="final name"
+                assert historical(d1,duplicate)["title"]=="original"
+        finally:
+            api.DATA,api.DB,api.today,api.now=original
+    print("PASS: retroactive visible title, historical status preservation, duplicate isolation, undo, concurrent treatment and archive creation time.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -577,3 +650,4 @@ if __name__=="__main__":
     test_automatic_midnight_resolution()
     test_field_level_merge()
     test_waiting_priority()
+    test_historical_titles()
