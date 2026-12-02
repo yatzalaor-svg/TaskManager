@@ -2,6 +2,11 @@
 import contextlib
 import datetime as dt
 import tempfile
+import os
+import io
+import math
+import struct
+import wave
 from pathlib import Path
 import tkinter as tk
 import tkinter.font as tkfont
@@ -13,6 +18,30 @@ def custom_time(value, current):
     except ValueError: raise ValueError("שעה לא תקינה")
     if target<=current: target+=dt.timedelta(days=1)
     return target
+
+def default_sound_path():
+    """Use an actual Windows WAV, independent of the user's sound-scheme aliases."""
+    media=Path(os.environ.get("WINDIR",os.environ.get("SystemRoot",r"C:\Windows")))/"Media"
+    for name in ("Windows Notify System Generic.wav","Windows Notify.wav","Windows Ding.wav","Windows Notify Calendar.wav"):
+        path=media/name
+        if path.is_file(): return path
+    return None
+
+def default_sound_bytes():
+    # Small deterministic PCM fallback; no download, third-party asset or codec.
+    rate=22050
+    out=io.BytesIO()
+    samples=[]
+    for freq in (660,880):
+        length=int(rate*.16)
+        for i in range(length):
+            envelope=min(1,i/220,(length-i)/650)
+            samples.append(int(10000*envelope*math.sin(2*math.pi*freq*i/rate)))
+        samples.extend([0]*int(rate*.035))
+    with wave.open(out,"wb") as f:
+        f.setparams((1,2,rate,0,"NONE","not compressed"))
+        f.writeframes(struct.pack("<"+"h"*len(samples),*samples))
+    return out.getvalue()
 
 def run_desktop(api):
     root=tk.Tk()
@@ -36,12 +65,18 @@ def run_desktop(api):
         nonlocal temp
         try:
             import winsound
-            if sound:
-                with tempfile.NamedTemporaryFile(suffix=".wav",delete=False) as f:
-                    temp=f.name; f.write(sound)
-                winsound.PlaySound(temp,winsound.SND_FILENAME|winsound.SND_ASYNC)
-            else:
-                winsound.PlaySound("SystemExclamation",winsound.SND_ALIAS|winsound.SND_ASYNC)
+            if not sound:
+                path=default_sound_path()
+                if path:
+                    try:
+                        winsound.PlaySound(str(path),winsound.SND_FILENAME|winsound.SND_ASYNC|winsound.SND_NODEFAULT)
+                        return
+                    except RuntimeError:
+                        pass
+                sound=default_sound_bytes()
+            with tempfile.NamedTemporaryFile(suffix=".wav",delete=False) as f:
+                temp=f.name; f.write(sound)
+            winsound.PlaySound(temp,winsound.SND_FILENAME|winsound.SND_ASYNC|winsound.SND_NODEFAULT)
         except Exception:
             root.bell()
     def dismiss():

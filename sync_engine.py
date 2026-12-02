@@ -10,8 +10,8 @@ import uuid
 import secrets
 
 FORMAT = 1  # existing workspace manifest
-EVENT_FORMAT = 3  # old clients fail closed on packets from diary-capable versions
-DEFAULT_CATEGORIES = ["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע","הוצאות קבלות"]
+EVENT_FORMAT = 4  # old clients fail closed on packets from diary-capable versions
+DEFAULT_CATEGORIES = ["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sync_versions(id TEXT PRIMARY KEY,entity TEXT NOT NULL,parents TEXT NOT NULL,body TEXT NOT NULL,device TEXT NOT NULL,at TEXT NOT NULL);
@@ -43,7 +43,7 @@ def records(c):
         out["category:"+str(r["id"])]=row
     tasks={r["id"]:{"task":dict(r),"daily":[],"meta":None,"future":None} for r in c.execute("SELECT * FROM tasks")}
     for bundle in tasks.values():
-        for field in ("start_time","end_time"):
+        for field in ("start_time","end_time","future_state","continuation_of"):
             if bundle["task"].get(field) is None: bundle["task"].pop(field,None)
     for r in c.execute("SELECT * FROM daily ORDER BY day,task_id"): tasks[r["task_id"]]["daily"].append(dict(r))
     for table,key in [("completion_meta","meta"),("completion_future","future")]:
@@ -98,12 +98,12 @@ def _flatten(entity, body):
     if body is None: return {}
     if entity.startswith("task:"):
         t=body["task"]
-        special={"planned","completed_at","deleted_at","reminder_at","reminder_token","category_id","pos","start_time","end_time"}
+        special={"planned","completed_at","deleted_at","reminder_at","reminder_token","category_id","pos","start_time","end_time","future_state"}
         fields={("field",k):v for k,v in t.items() if k not in special}
         fields[("location",)]=[t["category_id"],t["pos"],t.get("start_time"),t.get("end_time")]
         fields[("reminder",)]=[t.get("reminder_at"),t.get("reminder_token")]
         fields[("planned",)]=t["planned"]
-        fields[("terminal",)]=[t["completed_at"],t["deleted_at"],body.get("meta"),body.get("future")]
+        fields[("terminal",)]=[t["completed_at"],t["deleted_at"],body.get("meta"),body.get("future"),t.get("future_state")]
         for r in body["daily"]:
             day=r["day"]
             fields[("day",day)]=[r["status"],r["event_at"]]
@@ -127,7 +127,8 @@ def _inflate(entity, fields):
     if start is not None or end is not None: t["start_time"],t["end_time"]=start,end
     t["reminder_at"],t["reminder_token"]=fields[("reminder",)]
     t["planned"]=fields[("planned",)]
-    t["completed_at"],t["deleted_at"],meta,future=fields[("terminal",)]
+    t["completed_at"],t["deleted_at"],meta,future,flag=fields[("terminal",)]
+    if t["completed_at"] and flag: t["future_state"]=flag
     daily=[]
     for key,value in fields.items():
         if key[0]!="day": continue
@@ -530,12 +531,14 @@ def resolve_diary_overlaps(c):
         body={"task":dict(c.execute("SELECT * FROM tasks WHERE id=?",(r["id"],)).fetchone()),
               "daily":[dict(d) for d in c.execute("SELECT * FROM daily WHERE task_id=? ORDER BY day",(r["id"],))],
               "meta":None,"future":None}
-        for field in ("start_time","end_time"): body["task"].pop(field,None)
+        for field in ("start_time","end_time","future_state","continuation_of"):
+            if body["task"].get(field) is None: body["task"].pop(field,None)
         for table,key in (("completion_meta","meta"),("completion_future","future")):
             v=c.execute("SELECT * FROM "+table+" WHERE task_id=?",(r["id"],)).fetchone()
             if v: body[key]=dict(v)
         versions.append(_relocation_version(c,"task:"+str(r["id"]),body))
     queue(c,versions)
+    put(c,"relocation_pending",sorted(set(get(c,"relocation_pending",[]))|{r["id"] for r in losers}))
 
 def materialize(c):
     """Apply complete selected task bundles atomically; no mixed completion history."""
@@ -660,7 +663,7 @@ def configure(c,p,data_dir):
         d=manifest(path); workspace=d["workspace"]
         if c.execute("SELECT 1 FROM tasks LIMIT 1").fetchone(): raise ValueError("במחשב זה קיימות משימות. אין להצטרף לפני גיבוי והכנת מסד ריק.")
         existing=[r[0] for r in c.execute("SELECT name FROM categories ORDER BY id")]
-        if existing not in ([],DEFAULT_CATEGORIES): raise ValueError("במחשב זה קיימות קטגוריות מותאמות. יש להכין מסד ריק לאחר גיבוי.")
+        if existing not in ([],DEFAULT_CATEGORIES,DEFAULT_CATEGORIES+["הוצאות קבלות"]): raise ValueError("במחשב זה קיימות קטגוריות מותאמות. יש להכין מסד ריק לאחר גיבוי.")
         c.execute("DELETE FROM undo_log"); c.execute("DELETE FROM categories")
         c.execute("DELETE FROM settings WHERE key IN ('sound_high','sound_normal','sound_low')")
         put(c,"workspace",workspace)
@@ -704,13 +707,22 @@ def read_packets(p,marker,known):
         i=f.stem.removeprefix("tm-event-")
         if i in known: continue
         raw=f.read_bytes(); packet=json.loads(raw)
-        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
+        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,3,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
         packets.append((i,hashlib.sha256(raw).hexdigest(),packet["versions"]))
     if marker["seed"] not in known and not any(i==marker["seed"] for i,_,_ in packets):
         raise ValueError("נתוני הפתיחה טרם הגיעו לתיקייה; יש להמתין לסנכרון הקבצים")
     return packets
 def ingest_packets(c,packets):
     todo=[v for _,_,vs in packets for v in vs]
+    # Also notify a device receiving a relocation already resolved elsewhere.
+    # Ignore previously received versions and historical imports on initial join.
+    incoming=set()
+    if not get(c,"joining"):
+        for v in todo:
+            if v["entity"].startswith("task:") and v["device"].startswith("diary-relocation:") and not c.execute("SELECT 1 FROM sync_versions WHERE id=?",(v["id"],)).fetchone():
+                ident=int(v["entity"].split(":")[1])
+                r=c.execute("SELECT start_time FROM tasks WHERE id=?",(ident,)).fetchone()
+                if not r or r[0] is not None: incoming.add(ident)
     while todo:
         rest=[v for v in todo if not add_version(c,v)]
         if len(rest)==len(todo): raise ValueError("ממתין לקבצי סנכרון קודמים שטרם הגיעו")
@@ -718,10 +730,13 @@ def ingest_packets(c,packets):
     c.executemany("INSERT INTO sync_files VALUES (?,?)",[(i,d) for i,d,_ in packets])
     reconciled=reconcile(c)
     changed=materialize(c) if packets or reconciled or get(c,"joining") else False
+    if incoming:
+        moved={i for i in incoming if c.execute("SELECT 1 FROM tasks WHERE id=? AND start_time IS NULL",(i,)).fetchone()}
+        if moved: put(c,"relocation_pending",sorted(set(get(c,"relocation_pending",[]))|moved))
     put(c,"joining",False)
     return changed
 def status(c):
-    return dict(conflict_policy=_policy(c),enabled=get(c,"enabled",False),workspace=bool(get(c,"workspace")),joining=get(c,"joining",False),path=get(c,"path",""),interval=get(c,"interval",60),startup=get(c,"startup",True),last=get(c,"last"),error=get(c,"error",""),revision=get(c,"revision",0),conflicts=conflicts(c),pending=c.execute("SELECT COUNT(*) FROM sync_outbox WHERE sent=0").fetchone()[0])
+    return dict(conflict_policy=_policy(c),enabled=get(c,"enabled",False),workspace=bool(get(c,"workspace")),joining=get(c,"joining",False),path=get(c,"path",""),interval=get(c,"interval",5),startup=get(c,"startup",True),last=get(c,"last"),relocation_notice=get(c,"relocation_notice"),error=get(c,"error",""),revision=get(c,"revision",0),conflicts=conflicts(c),pending=c.execute("SELECT COUNT(*) FROM sync_outbox WHERE sent=0").fetchone()[0])
 def resolve(c,e,choice,expected):
     h=heads(c,e)
     if sorted(expected)!=sorted(r["id"] for r in h): raise ValueError("ההתנגשות השתנתה; יש לרענן")

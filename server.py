@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.0.1"
+VERSION = "6.1.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -157,6 +157,8 @@ def init():
             old_sync=probe.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_config'").fetchone()
         if old_cols and "start_time" not in old_cols:
             backup(DATA/"backups"/("before-v6.0.0-diary-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
+        if old_cols and "future_state" not in old_cols:
+            backup(DATA/"backups"/("before-v6.1.0-continuation-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
         if old_cols and not old_sync:
             backup(DATA/"backups"/("before-v5.3.0-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
         if old_cols and not old_future:
@@ -172,17 +174,18 @@ def init():
         with c:
             if "diary" not in {r[1] for r in c.execute("PRAGMA table_info(categories)")}:
                 c.execute("ALTER TABLE categories ADD COLUMN diary INTEGER NOT NULL DEFAULT 0 CHECK(diary IN (0,1))")
-            for col in ("start_time","end_time"):
+            for col in ("start_time","end_time","future_state","continuation_of"):
                 if col not in {r[1] for r in c.execute("PRAGMA table_info(tasks)")}:
-                    c.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
+                    c.execute(f"ALTER TABLE tasks ADD COLUMN {col} "+("INTEGER" if col=="continuation_of" else "TEXT"))
         with c:
             cols={r[1] for r in c.execute("PRAGMA table_info(tasks)")}
             for col in ("reminder_at","reminder_token"):
                 if col not in cols: c.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
+            c.execute("CREATE INDEX IF NOT EXISTS task_continuation ON tasks(continuation_of)")
             c.execute("CREATE INDEX IF NOT EXISTS task_schedule ON tasks(category_id,planned,start_time) WHERE start_time IS NOT NULL")
             if not c.execute("SELECT 1 FROM settings WHERE key='last_day'").fetchone():
                 c.executemany("INSERT INTO settings VALUES (?,?)",[("last_day",today()),("near_hours","24")])
-                c.executemany("INSERT INTO categories(name,pos) VALUES (?,?)",[(n,i) for i,n in enumerate(["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע","הוצאות קבלות"])])
+                c.executemany("INSERT INTO categories(name,pos) VALUES (?,?)",[(n,i) for i,n in enumerate(["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע"])])
             normalize_completed_history(c)
         sync.init(c)
 def active_sql(): return "completed_at IS NULL AND deleted_at IS NULL"
@@ -261,16 +264,18 @@ def rows(c,sql,args=()): return [dict(r) for r in c.execute(sql,args)]
 def journal_rows(c,day):
     # Preserve historical status and metadata, while displaying the canonical
     # task title by ID (including after sync, undo, or restoration).
-    result=rows(c,"""SELECT d.*,t.title AS current_title,t.start_time,t.end_time,k.diary AS diary FROM daily d
+    result=rows(c,"""SELECT d.*,t.title AS current_title,t.start_time,t.end_time,k.diary AS diary,t.future_state FROM daily d
         JOIN tasks t ON t.id=d.task_id JOIN categories k ON k.id=t.category_id WHERE d.day=?
         ORDER BY d.category_pos,CASE WHEN t.start_time IS NOT NULL THEN t.start_time END,d.pos,d.task_id""",(day,))
     for r in result: r["title"]=r.pop("current_title")
     return result
 
 def task_history(c,i):
-    t=c.execute("SELECT id,title FROM tasks WHERE id=?",(i,)).fetchone()
+    t=c.execute("SELECT id,title,continuation_of FROM tasks WHERE id=?",(i,)).fetchone()
     if not t: raise ValueError("המשימה אינה קיימת")
-    history=rows(c,"SELECT day,status,event_at FROM daily WHERE task_id=? ORDER BY day DESC",(i,))
+    root=t["continuation_of"] or i
+    history=rows(c,"""SELECT d.day,d.status,d.event_at,t.future_state FROM tasks t JOIN daily d ON d.task_id=t.id
+        WHERE t.id=? OR t.continuation_of=? ORDER BY d.day DESC,d.event_at DESC,t.id DESC""",(root,root))
     return {"title":t["title"],"history":history}
 
 def read_state(c,day):
@@ -435,6 +440,11 @@ def dispatch(c,p):
     if not merge: record_undo(c,p)
     act(c,p)
 
+class CategoryInUse(ValueError):
+    def __init__(self, days):
+        super().__init__("לא ניתן למחוק קטגוריה זו מפני שיש בה משימות קיימות בתאריכים:")
+        self.days=days
+
 class HistoryResetRequired(ValueError):
     pass
 
@@ -459,6 +469,8 @@ def journal_status_edit(c,p,td):
     if row["status"]!=p.get("expected_status"):
         raise ValueError("מצב הטיפול השתנה. יש לרענן ולנסות שוב.")
     if row["status"]==status: return
+    if r["future_state"]=="reopened" and row["status"]=="completed":
+        raise ValueError("הושלמה ונפתחה משימת המשך. כדי לשנות את ההשלמה המקורית, יש לבטל תחילה את פתיחת ההמשך.")
     event=day+"T"+(now().strftime("%H:%M:%S") if day==today() else "23:59:59")
     if status=="completed":
         c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
@@ -467,7 +479,7 @@ def journal_status_edit(c,p,td):
     reopening=bool(r["completed_at"] and r["completed_at"][:10]==day and row["status"]=="completed")
     restoring_removed=bool(r["deleted_at"] and r["deleted_at"][:10]==day and row["status"]=="cancelled")
     if reopening:
-        c.execute("UPDATE tasks SET completed_at=NULL,deleted_at=NULL WHERE id=?",(i,))
+        c.execute("UPDATE tasks SET completed_at=NULL,deleted_at=NULL,future_state=NULL WHERE id=?",(i,))
         c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
         # Only visible journal rows count as existing history. A prior
         # completion-date adjustment may have hidden later rows; do not
@@ -506,7 +518,8 @@ def act(c,p):
         k=category(c,p.get("id")); c.execute("UPDATE categories SET name=? WHERE id=?",(textval(p.get("name")),k["id"]))
     elif a=="category_delete":
         k=category(c,p.get("id"))
-        if c.execute("SELECT 1 FROM tasks WHERE category_id=? AND "+active_sql()+" AND (?=0 OR planned>=?)",(k["id"],k["diary"],td)).fetchone(): raise ValueError("יש להעביר או להסיר את כל המשימות הפעילות בקטגוריה לפני הסרתה.")
+        dates=[r[0] for r in c.execute("SELECT DISTINCT planned FROM tasks WHERE category_id=? AND "+active_sql()+" AND (?=0 OR planned>=? OR planned=?) ORDER BY planned",(k["id"],k["diary"],td,pin or td))]
+        if dates: raise CategoryInUse(dates)
         c.execute("UPDATE categories SET deleted=1 WHERE id=?",(k["id"],))
     elif a=="category_order":
         ids=p.get("ids"); existing=[r[0] for r in c.execute("SELECT id FROM categories WHERE deleted=0")]
@@ -538,6 +551,31 @@ def act(c,p):
             if reminder and r["reminder_at"] and reminder==r["reminder_at"][:16]: reminder=r["reminder_at"]
             pos=r["pos"] if (cat,day)==(r["category_id"],r["planned"]) else next_pos(c,cat,day)
             c.execute("UPDATE tasks SET category_id=?,title=?,notes=?,priority=?,planned=?,deadline=?,pos=?,reminder_at=?,reminder_token=?,start_time=?,end_time=? WHERE id=?",(cat,title,notes,priority,day,deadline,pos,reminder,r["reminder_token"] if reminder==r["reminder_at"] else uuid.uuid4().hex if reminder else None,start,end,r["id"]))
+            if title!=r["title"]:
+                root=r["continuation_of"] or r["id"]
+                c.execute("UPDATE tasks SET title=? WHERE id=? OR continuation_of=?",(title,root,root))
+    elif a=="future_reopen":
+        r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL AND future_state='pending'",(p.get("id"),)).fetchone()
+        if not r: raise ValueError("המשימה כבר נפתחה להמשך או אינה ברשימה.")
+        day=dayval(p.get("day"))
+        if day<td: raise ValueError("יש לבחור את היום הנוכחי או תאריך עתידי.")
+        cat=r["category_id"]
+        c.execute("UPDATE categories SET deleted=0 WHERE id=?",(cat,))
+        start,end=schedule_times(c,cat,day,r["start_time"],r["end_time"])
+        # One immutable continuation ID per completed cycle, even if two
+        # disconnected computers reopen the same completion independently.
+        ident=2**52+int(hashlib.sha256(("TaskManager-continuation-v1:"+str(r["id"])).encode()).hexdigest()[:13],16)
+        if c.execute("SELECT 1 FROM tasks WHERE id=?",(ident,)).fetchone():
+            raise ValueError("משימת ההמשך כבר קיימת.")
+        delta=dt.date.fromisoformat(day)-dt.date.fromisoformat(r["planned"])
+        def shifted(v):
+            return (dt.datetime.fromisoformat(v)+delta).isoformat(timespec="seconds" if len(v)>16 else "minutes") if v else None
+        deadline,reminder=shifted(r["deadline"]),shifted(r["reminder_at"])
+        token=hashlib.sha256(("continuation-reminder:"+str(ident)+":"+str(reminder)).encode()).hexdigest() if reminder else None
+        c.execute("""INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token,start_time,end_time,continuation_of)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  (ident,cat,r["title"],r["notes"],r["priority"],day,deadline,next_pos(c,cat,day),r["created"],reminder,token,start,end,r["continuation_of"] or r["id"]))
+        c.execute("UPDATE tasks SET future_state='reopened' WHERE id=?",(r["id"],))
     elif a=="journal_status":
         journal_status_edit(c,p,td)
     elif a=="task_priority":
@@ -594,6 +632,7 @@ def act(c,p):
                     c.execute("UPDATE daily SET status='cancelled' WHERE day=? AND task_id=?",(target,r["id"]))
         elif a=="complete":
             set_completion(c,r,pin+"T23:59:59" if pin else event)
+            c.execute("UPDATE tasks SET future_state=? WHERE id=?",("pending" if p.get("future") is True else None,r["id"]))
         elif a=="treated_schedule":
             # A postponed task is still treated on its action day. Never create
             # pending journal rows in the gap; retain the task's actual metadata.
@@ -640,7 +679,7 @@ def act(c,p):
         else:
             c.execute("UPDATE daily SET status=?,event_at=? WHERE day=? AND task_id=? AND status='completed'",(m["old_status"],m["old_event"],m["day"],i))
         c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
-        c.execute("UPDATE tasks SET completed_at=NULL WHERE id=?",(i,))
+        c.execute("UPDATE tasks SET completed_at=NULL,future_state=NULL WHERE id=?",(i,))
         restore_later_daily(c,i)
         # A dialog can remain open across midnight.
         if r["planned"]<td and not diary_category(c,r["category_id"]):
@@ -652,6 +691,11 @@ def act(c,p):
     elif a=="completion_edit":
         r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL",(p.get("id"),)).fetchone()
         if not r: raise ValueError("המשימה אינה בארכיון")
+        if r["future_state"]=="reopened":
+            ident=2**52+int(hashlib.sha256(("TaskManager-continuation-v1:"+str(r["id"])).encode()).hexdigest()[:13],16)
+            child=c.execute("SELECT planned FROM tasks WHERE id=?",(ident,)).fetchone()
+            if child and completion_value(p.get("completed_at"))[:10]>child["planned"]:
+                raise ValueError("מועד ההשלמה אינו יכול להיות מאוחר ממועד משימת ההמשך.")
         set_completion(c,r,p.get("completed_at"))
     elif a=="settings":
         v=p.get("near_hours")
@@ -723,6 +767,10 @@ def sync_once():
             with LOCK,contextlib.closing(connect()) as c, c:
                 sync.mark_published(c,plan)
                 sync.put(c,"last",stamp()); sync.put(c,"error","")
+                moved=sync.get(c,"relocation_pending",[])
+                if moved:
+                    sync.put(c,"relocation_notice",{"id":uuid.uuid4().hex,"count":len(set(moved))})
+                    sync.put(c,"relocation_pending",[])
         except Exception as e:
             with LOCK,contextlib.closing(connect()) as c, c: sync.put(c,"error",str(e))
             safe_log("Sync:",repr(e),flush=True)
@@ -737,6 +785,11 @@ def sync_request(p):
             return {"path":result.read_text(encoding="utf-8") if result.exists() else None}
     if op=="status":
         with LOCK,contextlib.closing(connect()) as c: return sync.status(c)
+    if op=="ack_notice":
+        with LOCK,contextlib.closing(connect()) as c,c:
+            notice=sync.get(c,"relocation_notice")
+            if notice and notice["id"]==p.get("id"): sync.put(c,"relocation_notice",None)
+            return sync.status(c)
     if op=="now":
         sync_once()
     elif op=="configure":
@@ -769,7 +822,7 @@ def sync_worker():
         if initial: sync_once()
         while not STOP_EVENT.is_set():
             with LOCK,contextlib.closing(connect()) as c:
-                enabled=sync.get(c,"enabled",False); interval=sync.get(c,"interval",60)
+                enabled=sync.get(c,"enabled",False); interval=sync.get(c,"interval",5)
             if SYNC_WAKE.wait(interval*60 if enabled and interval else 3600):
                 SYNC_WAKE.clear()
                 continue
@@ -906,6 +959,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     safe_log("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
             return self.reply(result)
+        except CategoryInUse as e: return self.reply({"error":str(e),"code":"category_in_use","dates":e.days},409)
         except HistoryResetRequired as e: return self.reply({"error":str(e),"code":"history_reset_required"},409)
         except (ValueError,TypeError,KeyError,sqlite3.IntegrityError) as e: return self.reply({"error":str(e)},400)
         except Exception as e:

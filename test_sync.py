@@ -827,18 +827,19 @@ def test_diary_overlap_policies():
                 def sync_now():
                     result=api.sync_request({"op":"now"})
                     assert not result["error"] and not result["conflicts"],result
+                    return result
                 def add(title,start=None,end=None,category_id=None,notes=""):
                     act("task_add",title=title,category_id=category_id if category_id is not None else cat,planned=day,priority="normal",notes=notes,start_time=start,end_time=end)
                     return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
                 use("a");act("category_add",name="Diary",diary=True)
                 cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
                 if placement=="backup":
-                    for k in (1,2,3,4): act("category_delete",id=k)
+                    for k in (1,2,3): act("category_delete",id=k)
                     dest=None
                 elif placement=="above":
-                    dest=4;anchor=add("anchor",category_id=dest)
+                    dest=3;anchor=add("anchor",category_id=dest)
                 else:
-                    act("category_order",ids=[cat,1,2,3,4]);dest=1;anchor=add("anchor",category_id=dest)
+                    act("category_order",ids=[cat,1,2,3]);dest=1;anchor=add("anchor",category_id=dest)
                 config(True);use("b");config();use("c");config()
                 use("a");a=add("first","09:00","10:00",notes="first note")
                 use("b");b=add("second","09:30","10:30",notes="second note")
@@ -846,7 +847,12 @@ def test_diary_overlap_policies():
                 # A newer priority edit must not make the earlier scheduling
                 # action win in latest mode.
                 act("task_priority",id=a,priority="high")
-                sync_now();use("b");sync_now();use("c");sync_now();use("a");sync_now();use("b");sync_now()
+                sync_now();use("b");n1=sync_now();use("c");n2=sync_now();use("a");n3=sync_now();use("b");sync_now()
+                for n in (n1,n2,n3):
+                    assert n["relocation_notice"]["count"]==1,n
+                notice=n3["relocation_notice"]
+                use("a");api.sync_request({"op":"ack_notice","id":notice["id"]})
+                assert not sync_now()["relocation_notice"]
                 loser,winner=(a,b) if policy=="latest" else (b,a)
                 snapshots=[]
                 for n in ("a","b","c"):
@@ -943,6 +949,144 @@ def test_journal_status_edit():
     finally:api.DATA,api.DB,api.today,api.now=original
     print("PASS: historical status choices, reopening with/without intervening pending days, removal classification, diary restriction, undo and sync.")
 
+
+def test_future_continuation_and_defaults():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    try:
+        for policy in ("latest","earliest"):
+            with tempfile.TemporaryDirectory() as tmp:
+                base=Path(tmp);share=base/"shared";share.mkdir()
+                day="2031-06-01"; clock=[dt.datetime.fromisoformat(day+"T09:00:00")]
+                api.today=lambda:day;api.now=lambda:clock[0]
+                def use(n):
+                    api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+                def q(sql,args=()):
+                    with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+                def state():
+                    with contextlib.closing(api.connect()) as c:return api.read_state(c,day)
+                def act(a,**kw):
+                    with contextlib.closing(api.connect()) as c,c:
+                        api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+                def sync_now():
+                    result=api.sync_request({"op":"now"})
+                    assert not result["error"] and not result["conflicts"],result
+                def config(create=False):
+                    result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=create,conflict_policy=policy if create else None))
+                    assert not result["error"],result
+                use("a")
+                assert [r["name"] for r in q("SELECT name FROM categories ORDER BY pos")]==eng.DEFAULT_CATEGORIES
+                assert state()["sync"]["interval"]==5
+                act("task_add",title="cycle",category_id=1,planned=day,priority="normal",notes="keep")
+                i=q("SELECT id FROM tasks")[0]["id"]
+                act("complete",id=i,future=True)
+                assert state()["archive"][0]["future_state"]=="pending"
+                assert state()["daily"][0]["future_state"]=="pending"
+                act("undo"); assert state()["tasks"][0]["id"]==i and not state()["archive"]
+                act("complete",id=i,future=True)
+                act("future_reopen",id=i,day=day)
+                assert state()["archive"][0]["future_state"]=="reopened"
+                assert state()["tasks"][0]["continuation_of"]==i
+                assert len(state()["daily"])==2
+                act("undo"); assert state()["archive"][0]["future_state"]=="pending" and not state()["tasks"]
+                config(True);use("b");config();use("c");config()
+                use("a");clock[0]+=dt.timedelta(minutes=1);act("future_reopen",id=i,day="2031-06-03")
+                use("b");clock[0]+=dt.timedelta(minutes=1);act("future_reopen",id=i,day="2031-06-05")
+                sync_now();use("a");sync_now();use("c");sync_now();use("b");sync_now()
+                chosen="2031-06-05" if policy=="latest" else "2031-06-03"
+                snapshots=[]
+                for n in ("a","b","c"):
+                    use(n); archive=state()["archive"]
+                    assert len(archive)==1 and archive[0]["future_state"]=="reopened"
+                    child=q("SELECT * FROM tasks WHERE continuation_of=?",(i,))
+                    assert len(child)==1 and child[0]["planned"]==chosen,child
+                    assert child[0]["notes"]=="keep"
+                    assert q("SELECT day,status FROM daily ORDER BY day")==[{"day":day,"status":"completed"}]
+                    assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}] and not q("PRAGMA foreign_key_check")
+                    snapshots.append(child)
+                assert snapshots[0]==snapshots[1]==snapshots[2]
+                day=chosen;clock[0]=dt.datetime.fromisoformat(day+"T09:00:00")
+                use("a"); j=snapshots[0][0]["id"]
+                act("task_edit",id=j,title="renamed",category_id=1,planned=day,priority="normal",notes="keep")
+                assert q("SELECT DISTINCT title FROM tasks")==[{"title":"renamed"}]
+                act("complete",id=j,future=True)
+                act("future_reopen",id=j,day=day)
+                assert len(state()["archive"])==2
+                assert len(state()["tasks"])==1
+                with contextlib.closing(api.connect()) as c:
+                    assert len(api.task_history(c,j)["history"])==3
+                sync_now();use("b");sync_now()
+                assert len(state()["archive"])==2 and len(state()["tasks"])==1
+                # Category deletion blocked by all active dates, with no mutations.
+                act("task_add",title="tomorrow",category_id=1,planned="2031-06-09",priority="normal")
+                try:act("category_delete",id=1)
+                except api.CategoryInUse as e:assert e.days==[day,"2031-06-09"],e.days
+                else:raise AssertionError("category deletion accepted")
+                act("category_delete",id=2)
+                assert q("SELECT deleted FROM categories WHERE id=2")==[{"deleted":1}]
+    finally:api.DATA,api.DB,api.today,api.now=original
+    print("PASS: defaults, continuation queue, same-day and future reopening, both conflict policies, 3-device convergence, repeated completions, history, rename, undo and category dates.")
+
+def test_default_reminder_sound():
+    import os,io,wave
+    import reminders
+    old=os.environ.get("WINDIR")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["WINDIR"]=tmp
+            media=Path(tmp)/"Media";media.mkdir()
+            assert reminders.default_sound_path() is None
+            data=reminders.default_sound_bytes()
+            with wave.open(io.BytesIO(data),"rb") as f:
+                assert f.getnchannels()==1 and f.getsampwidth()==2 and f.getnframes()>0
+                assert any(f.readframes(f.getnframes()))
+            sample=media/"Windows Notify System Generic.wav";sample.write_bytes(data)
+            assert reminders.default_sound_path()==sample
+    finally:
+        if old is None:os.environ.pop("WINDIR",None)
+        else:os.environ["WINDIR"]=old
+    print("PASS: default sound path and valid audible PCM fallback.")
+
+
+def test_multiple_relocation_notices():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);share=base/"shared";share.mkdir();day="2031-07-01"
+            api.today=lambda:day
+            api.now=lambda:dt.datetime.fromisoformat(day+"T08:00:00")
+            def use(n):
+                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            def q(sql,args=()):
+                with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+            def act(a,**kw):
+                with contextlib.closing(api.connect()) as c,c:
+                    api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+            def config(create=False):
+                result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=create))
+                assert not result["error"],result
+            def sync_now():
+                result=api.sync_request({"op":"now"})
+                assert not result["error"],result
+                return result
+            def add(name,start,end):
+                act("task_add",title=name,category_id=cat,planned=day,priority="normal",start_time=start,end_time=end)
+            use("a");act("category_add",name="diary",diary=True);cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+            config(True);use("b");config()
+            use("a");add("a1","08:00","09:00");add("a2","10:00","11:00")
+            use("b");add("b1","08:30","09:30");add("b2","10:30","11:30")
+            sync_now();use("a");r=sync_now()
+            assert r["relocation_notice"]["count"]==2,r
+            use("b");r=sync_now();assert r["relocation_notice"]["count"]==2,r
+            assert len(q("SELECT id FROM tasks WHERE start_time IS NULL"))==2
+            ident=r["relocation_notice"]["id"]
+            api.sync_request({"op":"ack_notice","id":ident})
+            assert sync_now()["relocation_notice"] is None
+    finally:api.DATA,api.DB,api.today,api.now=original
+    print("PASS: multi-task relocation count, notice on both devices, no repeat after dismissal.")
+
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -958,3 +1102,7 @@ if __name__=="__main__":
     test_diary_categories()
     test_diary_overlap_policies()
     test_journal_status_edit()
+
+    test_future_continuation_and_defaults()
+    test_default_reminder_sound()
+    test_multiple_relocation_notices()

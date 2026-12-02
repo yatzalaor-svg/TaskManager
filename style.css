@@ -266,3 +266,15 @@ main{max-width:1440px;padding:12px 14px}
 #journalEditChoices{display:flex;flex-direction:column;gap:5px}
 #journalEditChoices .journal-edit-option{font-size:13px;padding:5px 8px;text-align:right}
 #journalEditChoices .selected{outline:2px solid #24665b;outline-offset:-2px;font-weight:bold}
+
+/* 6.1: compact natural task titles, reminder state, continuation and sync notice. */
+.task-main .task-title{min-width:0}
+.reminder-tag .reminder-bell{width:14px;height:14px;color:#d3a221;vertical-align:-2px}
+.reminder-tag.reminder-past .reminder-bell{color:#cb2836}
+#futureButton{flex:none;color:#145c50}
+#futureRows,#categoryDateRows{display:grid;gap:6px}
+.future-option,.category-date-option{width:100%;text-align:right;white-space:normal}
+.future-option span{display:block}
+#relocationNotice{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#edf7f4;border:1px solid #b2d5c9;padding:6px 10px;margin-bottom:8px;border-radius:6px;color:#145c50}
+#relocationDismiss{padding:2px 8px}
+#syncDetails{white-space:pre-line}
