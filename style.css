@@ -233,3 +233,19 @@ main{max-width:1440px;padding:12px 14px}
 .toolbar #journalStatusFilter{flex:0 0 auto;max-width:100%}
 .archive-main .archive-created{flex:0 0 auto;unicode-bidi:isolate}
 .archive-row>div.archive-main{min-width:440px}
+
+/* 5.9.0: independent treatment statuses, archive spacing and on-demand history. */
+.archive-main .task-title{min-width:0;flex:0 1 auto}
+.history-row.history-partial{background:#e3efff;border-color:#b8d3f6}
+.history-row.history-treated{background:#f0e8fa;border-color:#d2bce8}
+.partial{color:#235f9e}
+.continuation{color:#71438f;font-weight:600}
+.journal-history{font-size:17px;line-height:1;color:#475c70;border:0;background:transparent;padding:2px 5px;flex:none}
+.journal-history:hover{background:#dce7f0}
+#taskHistoryDialog{width:70vw;max-width:calc(100vw - 24px);height:min(75vw,90vh);max-height:90vh;padding:18px}
+.task-history-header{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.task-history-header h2{margin:0}
+#taskHistoryName{font-weight:600;overflow-wrap:anywhere}
+.task-history-entry{justify-content:initial;gap:12px;padding:7px 12px}
+.task-history-date{flex:1;min-width:0}
+#modifierHint{position:fixed;z-index:1000;max-width:min(620px,calc(100vw - 16px));background:#fff;color:#263746;border:1px solid #aebdca;border-radius:5px;box-shadow:0 2px 8px #0002;padding:6px 9px;font-size:12px;pointer-events:none;white-space:normal}

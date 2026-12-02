@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "5.8.2"
+VERSION = "5.9.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -39,7 +39,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY, name TEXT NOT NULL, pos INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, category_id INTEGER NOT NULL REFERENCES categories(id), title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', priority TEXT NOT NULL CHECK(priority IN ('normal','high','low','waiting')), planned TEXT NOT NULL, deadline TEXT, pos INTEGER NOT NULL, created TEXT NOT NULL, completed_at TEXT, deleted_at TEXT);
-CREATE TABLE IF NOT EXISTS daily(day TEXT NOT NULL, task_id INTEGER NOT NULL REFERENCES tasks(id), title TEXT NOT NULL, category_name TEXT NOT NULL, category_id INTEGER NOT NULL, priority TEXT NOT NULL, deadline TEXT, status TEXT NOT NULL CHECK(status IN ('pending','treated','completed','rescheduled','cancelled')), event_at TEXT, pos INTEGER NOT NULL, category_pos INTEGER NOT NULL, PRIMARY KEY(day, task_id));
+CREATE TABLE IF NOT EXISTS daily(day TEXT NOT NULL, task_id INTEGER NOT NULL REFERENCES tasks(id), title TEXT NOT NULL, category_name TEXT NOT NULL, category_id INTEGER NOT NULL, priority TEXT NOT NULL, deadline TEXT, status TEXT NOT NULL CHECK(status IN ('pending','treated','partial','completed','rescheduled','cancelled')), event_at TEXT, pos INTEGER NOT NULL, category_pos INTEGER NOT NULL, PRIMARY KEY(day, task_id));
 CREATE TABLE IF NOT EXISTS completion_meta(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), day TEXT NOT NULL, old_status TEXT, old_event TEXT);
 CREATE TABLE IF NOT EXISTS completion_future(task_id INTEGER PRIMARY KEY REFERENCES tasks(id), payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS undo_log(id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, action TEXT NOT NULL, task_id INTEGER, payload TEXT NOT NULL);
@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS sounds(id TEXT PRIMARY KEY, name TEXT NOT NULL, data 
 CREATE TABLE IF NOT EXISTS reminder_delivered(token TEXT PRIMARY KEY);
 CREATE INDEX IF NOT EXISTS task_day ON tasks(planned,category_id,pos);
 CREATE INDEX IF NOT EXISTS daily_day ON daily(day,category_pos,pos);
+CREATE INDEX IF NOT EXISTS daily_task_day ON daily(task_id,day);
 """
 def safe_log(*parts, flush=False):
     """Logging must not break task or sync operations on legacy consoles."""
@@ -117,6 +118,33 @@ def migrate_priority():
         finally:
             c.execute("PRAGMA foreign_keys=ON")
 
+def migrate_treatment_status():
+    """Keep legacy treated as continuation; add partial without rewriting sync history."""
+    with contextlib.closing(connect()) as c:
+        row=c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='daily'").fetchone()
+        if not row or "'partial'" in row[0]: return
+        old=row[0]
+        constraint="CHECK(status IN ('pending','treated','completed','rescheduled','cancelled'))"
+        if constraint not in old or not old.startswith("CREATE TABLE daily"):
+            raise RuntimeError("מבנה יומן הטיפול אינו מוכר")
+        backup(DATA/"backups"/"before-v5.9.0-treatment.sqlite3")
+        c.execute("PRAGMA foreign_keys=OFF")
+        try:
+            with c:
+                c.execute("BEGIN IMMEDIATE")
+                cols=[r[1] for r in c.execute("PRAGMA table_info(daily)")]
+                names=",".join('"'+k.replace('"','""')+'"' for k in cols)
+                indexes=[r[0] for r in c.execute("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='daily' AND sql IS NOT NULL")]
+                create=old.replace("CREATE TABLE daily","CREATE TABLE daily_new",1).replace(constraint,"CHECK(status IN ('pending','treated','partial','completed','rescheduled','cancelled'))")
+                c.execute(create)
+                c.execute(f"INSERT INTO daily_new({names}) SELECT {names} FROM daily")
+                c.execute("DROP TABLE daily")
+                c.execute("ALTER TABLE daily_new RENAME TO daily")
+                for sql in indexes: c.execute(sql)
+                if c.execute("PRAGMA foreign_key_check").fetchone(): raise RuntimeError("בדיקת קשרי הנתונים נכשלה")
+        finally:
+            c.execute("PRAGMA foreign_keys=ON")
+
 def init():
     DATA.mkdir(parents=True,exist_ok=True)
     if DB.exists():
@@ -130,7 +158,9 @@ def init():
             backup(DATA/"backups"/("before-v5.1.1-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
         if old_cols and "reminder_at" not in old_cols:
             backup(DATA/"backups"/("before-v2-"+now().strftime("%Y%m%d-%H%M%S")+".sqlite3"))
-    if DB.exists(): migrate_priority()
+    if DB.exists():
+        migrate_priority()
+        migrate_treatment_status()
     with contextlib.closing(connect()) as c:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
@@ -163,7 +193,7 @@ def refresh(c,day):
       WHERE day=? AND status='rescheduled' AND task_id IN (SELECT id FROM tasks WHERE planned=? AND completed_at IS NULL AND deleted_at IS NULL)""",(day,day))
     c.execute("""UPDATE daily SET (title,category_name,category_id,priority,deadline,pos,category_pos)=
       (SELECT t.title,k.name,k.id,t.priority,t.deadline,t.pos,k.pos FROM tasks t JOIN categories k ON k.id=t.category_id WHERE t.id=daily.task_id)
-      WHERE day=? AND status IN ('pending','treated') AND task_id IN (SELECT id FROM tasks WHERE planned=? AND completed_at IS NULL AND deleted_at IS NULL)""",(day,day))
+      WHERE day=? AND status IN ('pending','treated','partial') AND task_id IN (SELECT id FROM tasks WHERE planned=? AND completed_at IS NULL AND deleted_at IS NULL)""",(day,day))
 def prune_waiting_history(c):
     # The current day snapshot is needed for treatment and completion; only
     # unattended waiting records from earlier days are excluded.
@@ -213,6 +243,12 @@ def journal_rows(c,day):
     for r in result: r["title"]=r.pop("current_title")
     return result
 
+def task_history(c,i):
+    t=c.execute("SELECT id,title FROM tasks WHERE id=?",(i,)).fetchone()
+    if not t: raise ValueError("המשימה אינה קיימת")
+    history=rows(c,"SELECT day,status,event_at FROM daily WHERE task_id=? ORDER BY day DESC",(i,))
+    return {"title":t["title"],"history":history}
+
 def read_state(c,day):
     day=dayval(day)
     td=operating_day(c)
@@ -223,12 +259,12 @@ def read_state(c,day):
     if pin and day==td:
         for t in tasks:
             old=c.execute("SELECT status FROM daily WHERE day=? AND task_id=?",(pin,t["id"])).fetchone()
-            t["status"]=old[0] if old and old[0] in ("pending","treated") else "pending"
+            t["status"]=old[0] if old and old[0] in ("pending","treated","partial") else "pending"
             t["registered_for_action"]=bool(old)
     daily=journal_rows(c,day)
     archive=rows(c,"""SELECT t.*,COALESCE(d.category_name,k.name) category_name FROM tasks t JOIN categories k ON k.id=t.category_id
       LEFT JOIN daily d ON d.task_id=t.id AND d.day=substr(t.completed_at,1,10) AND d.status='completed' WHERE t.completed_at IS NOT NULL ORDER BY t.completed_at DESC,t.id DESC""")
-    days=rows(c,"""SELECT day, COUNT(*) total,SUM(status='treated') treated,SUM(status='completed') completed,
+    days=rows(c,"""SELECT day, COUNT(*) total,SUM(status='treated') treated,SUM(status='partial') partial,SUM(status='completed') completed,
       SUM(status='pending') pending FROM daily GROUP BY day ORDER BY day DESC""")
     return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=journal_rows(c,pin) if pin else daily,server_now=stamp(),day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
 
@@ -446,7 +482,7 @@ def act(c,p):
         if not isinstance(ids,list) or sorted(ids)!=sorted(existing): raise ValueError("סדר משימות לא תקין; יש לרענן")
         c.execute("UPDATE tasks SET category_id=? WHERE id=?",(cat,r["id"]))
         c.executemany("UPDATE tasks SET pos=? WHERE id=?",[(i,x) for i,x in enumerate(ids)])
-    elif a in ("treated","treated_next","treated_schedule","untreated","complete","task_delete"):
+    elif a in ("treated","treated_partial","treated_next","treated_schedule","untreated","complete","task_delete"):
         r=task(c,p.get("id"))
         target=pin or td
         event=action_stamp(c)
@@ -459,7 +495,7 @@ def act(c,p):
             # Only an untouched waiting task is removed without a journal trace.
             # Explicit treatment survives ordinary removal, as for other priorities.
             handled=c.execute("""SELECT 1 FROM daily WHERE task_id=?
-                AND (status IN ('treated','completed') OR event_at IS NOT NULL) LIMIT 1""",(r["id"],)).fetchone()
+                AND (status IN ('treated','partial','completed') OR event_at IS NOT NULL) LIMIT 1""",(r["id"],)).fetchone()
             if r["priority"]=="waiting" and not handled:
                 purge_task_data(c,r,forget_reminder=False)
             else:
@@ -485,7 +521,7 @@ def act(c,p):
             c.execute("DELETE FROM daily WHERE task_id=? AND day>? AND day<?",(r["id"],target,nxt))
             if nxt!=r["planned"]:
                 c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(nxt,next_pos(c,r["category_id"],nxt),r["id"]))
-        elif a in ("treated","treated_next"):
+        elif a in ("treated","treated_partial","treated_next"):
             if a=="treated_next":
                 c.execute("UPDATE daily SET status='treated',event_at=COALESCE(event_at,?) WHERE day=? AND task_id=?",(event,target,r["id"]))
                 # For retrospective actions, do not move a task back into an elapsed day.
@@ -493,7 +529,7 @@ def act(c,p):
                 if nxt!=r["planned"]:
                     c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(nxt,next_pos(c,r["category_id"],nxt),r["id"]))
             else:
-                c.execute("UPDATE daily SET status='treated',event_at=? WHERE day=? AND task_id=?",(event,target,r["id"]))
+                c.execute("UPDATE daily SET status=?,event_at=? WHERE day=? AND task_id=?",("partial" if a=="treated_partial" else "treated",event,target,r["id"]))
         else:
             c.execute("UPDATE daily SET status='pending',event_at=NULL WHERE day=? AND task_id=?",(target,r["id"]))
     elif a=="purge_task":
@@ -731,6 +767,11 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK,contextlib.closing(connect()) as c:
                     c.execute("BEGIN IMMEDIATE"); rollover(c)
                     sync_capture(c); result=read_state(c,parse_qs(u.query).get("day",[operating_day(c)])[0]); c.commit(); daily_backup()
+                return self.reply(result)
+            if u.path=="/api/task-history":
+                i=int(parse_qs(u.query).get("id",["0"])[0])
+                with LOCK,contextlib.closing(connect()) as c:
+                    result=task_history(c,i)
                 return self.reply(result)
             if u.path=="/api/backup":
                 with LOCK,contextlib.closing(connect()) as c:

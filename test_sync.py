@@ -642,6 +642,87 @@ def test_historical_titles():
             api.DATA,api.DB,api.today,api.now=original
     print("PASS: retroactive visible title, historical status preservation, duplicate isolation, undo, concurrent treatment and archive creation time.")
 
+
+def test_treatment_modes():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp); share=base/"shared"; share.mkdir()
+        clock=[dt.date(2030,1,10)]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30,45))
+        def use(name):
+            api.DATA=base/name; api.DB=api.DATA/"tasks.sqlite3"; api.init()
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c); api.sync_capture(c)
+                api.dispatch(c,dict(action=a,**kw)); api.sync_capture(c,False)
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c:
+                return api.rows(c,sql,args)
+        def add(name,priority="normal"):
+            act("task_add",category_id=1,title=name,notes="",priority=priority,planned=api.today())
+            return q("SELECT id FROM tasks WHERE title=?",(name,))[0]["id"]
+        def hist(i):
+            with contextlib.closing(api.connect()) as c:
+                return [(r["day"],r["status"]) for r in api.task_history(c,i)["history"]]
+        def config(create=False):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def sync_now():
+            x=api.sync_request({"op":"now"})
+            assert not x["error"] and not x["conflicts"],x
+        try:
+            use("a")
+            i=add("old"); act("treated",id=i)
+            # Reconstruct the prior CHECK constraint, retaining actual rows and undo.
+            with contextlib.closing(api.connect()) as c:
+                old=c.execute("SELECT sql FROM sqlite_master WHERE name='daily'").fetchone()[0]
+                c.execute("PRAGMA foreign_keys=OFF")
+                with c:
+                    c.execute("ALTER TABLE daily RENAME TO daily_old")
+                    c.execute(old.replace(",'partial'",""))
+                    c.execute("INSERT INTO daily SELECT * FROM daily_old")
+                    c.execute("DROP TABLE daily_old")
+            use("a")
+            assert (api.DATA/"backups"/"before-v5.9.0-treatment.sqlite3").is_file()
+            d0=api.today()
+            assert hist(i)==[(d0,"treated")]
+            config(True); use("b"); config()
+            clock[0]+=dt.timedelta(days=1); d1=api.today()
+            use("a"); act("treated_partial",id=i)
+            assert hist(i)==[(d1,"partial"),(d0,"treated")]
+            act("undo"); assert hist(i)[0]==(d1,"pending")
+            act("treated_partial",id=i); sync_now()
+            use("b"); sync_now()
+            assert hist(i)==[(d1,"partial"),(d0,"treated")]
+            # Shift retains the current day; Ctrl and Alt reschedule.
+            j=add("shift"); act("treated",id=j)
+            assert hist(j)==[(d1,"treated")]
+            assert q("SELECT planned FROM tasks WHERE id=?",(j,))[0]["planned"]==d1
+            k=add("ctrl"); act("treated_next",id=k)
+            assert hist(k)==[(d1,"treated")]
+            l=add("alt"); act("treated_schedule",id=l,day="2030-01-14",source_day=d1)
+            assert hist(l)==[(d1,"treated")]
+            m=add("waiting","waiting"); act("treated_partial",id=m)
+            sync_now(); use("a"); sync_now()
+            assert hist(m)==[(d1,"partial")]
+            clock[0]+=dt.timedelta(days=1); d2=api.today()
+            act("complete",id=i)
+            assert hist(i)[0]==(d2,"completed")
+            act("completion_edit",id=i,completed_at=d1+"T11:00:00")
+            assert hist(i)==[(d1,"completed"),(d0,"treated")]
+            act("undo"); assert hist(i)[0]==(d2,"completed") and hist(i)[1]==(d1,"partial")
+            act("completion_edit",id=i,completed_at=d1+"T11:00:00")
+            sync_now(); use("b"); sync_now()
+            assert hist(i)==[(d1,"completed"),(d0,"treated")]
+            assert hist(m)==[(d2,"pending"),(d1,"partial")]
+            assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
+            assert not q("PRAGMA foreign_key_check")
+        finally:
+            api.DATA,api.DB,api.today,api.now=original
+    print("PASS: legacy status migration, partial/continuation, sync, undo, waiting and retrospective archive completion.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -651,3 +732,5 @@ if __name__=="__main__":
     test_field_level_merge()
     test_waiting_priority()
     test_historical_titles()
+
+    test_treatment_modes()
