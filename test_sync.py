@@ -1125,10 +1125,10 @@ def test_diary_push_and_past_confirmation():
             assert times()==before
             create("new","13:15","13:45",schedule_push="down")
             after=times()
-            assert after=={"past":("10:00","10:15"),"A":("13:46","14:16"),"B":("14:17","14:47"),"C":("14:48","15:18"),"new":("13:15","13:45")},after
+            assert after=={"past":("10:00","10:15"),"A":("13:45","14:15"),"B":("14:15","14:45"),"C":("14:45","15:15"),"new":("13:15","13:45")},after
             act("undo");assert times()==before
             create("new","13:15","13:45",schedule_push="up")
-            assert times()["A"]==("12:13","12:43") and times()["B"]==("12:44","13:14"),times()
+            assert times()["A"]==("12:15","12:45") and times()["B"]==("12:45","13:15"),times()
             act("undo");assert times()==before
             # Screenshot regression: 19:21–21:40 hits only the end of the new slot.
             act("category_add",name="Screenshot",diary=True)
@@ -1141,10 +1141,10 @@ def test_diary_push_and_past_confirmation():
             except api.ScheduleConflict as e: assert set(e.options)=={"down","move_up"},e.options
             else: raise AssertionError("missing conflict")
             create("screenshot","19:21","21:40",schedule_push="move_up")
-            assert times()==dict(screenshot_before,screenshot=("19:17","21:36")),times()
+            assert times()==dict(screenshot_before,screenshot=("19:18","21:37")),times()
             act("undo");assert times()==screenshot_before
             create("screenshot","19:21","21:40",schedule_push="down")
-            assert times()=={"morning":("08:00","09:00"),"short":("21:41","21:44"),"last":("21:45","22:04"),"screenshot":("19:21","21:40")},times()
+            assert times()=={"morning":("08:00","09:00"),"short":("21:40","21:43"),"last":("21:43","22:02"),"screenshot":("19:21","21:40")},times()
             act("undo");assert times()==screenshot_before
             # An isolated start-side overlap leaves a slot below.
             create("isolated","15:00","15:15")
@@ -1153,10 +1153,10 @@ def test_diary_push_and_past_confirmation():
             except api.ScheduleConflict as e: assert set(e.options)=={"up","move_down"},e.options
             else: raise AssertionError("missing reverse conflict")
             create("reverse","15:10","15:30",schedule_push="move_down")
-            assert times()==dict(before_reverse,reverse=("15:16","15:36")),times()
+            assert times()==dict(before_reverse,reverse=("15:15","15:35")),times()
             act("undo");assert times()==before_reverse
             create("reverse","15:10","15:30",schedule_push="up")
-            assert times()["isolated"]==("14:54","15:09"),times()
+            assert times()["isolated"]==("14:55","15:10"),times()
             act("undo");assert times()==before_reverse
             cat=oldcat
             create("end","23:00","23:55")
@@ -1175,7 +1175,7 @@ def test_diary_push_and_past_confirmation():
             assert times()==before
             use("a");create("new","13:45","14:15",schedule_push="down",deadline=day+"T23:59")
             expected=times()
-            assert expected["B"]==("14:16","14:46") and expected["C"]==("14:47","15:17"),expected
+            assert expected["B"]==("14:15","14:45") and expected["C"]==("14:45","15:15"),expected
             assert q("SELECT deadline FROM tasks WHERE title='new'")==[{"deadline":None}]
             sync_now();use("b");sync_now()
             assert times()==expected,(times(),expected)
@@ -1183,6 +1183,86 @@ def test_diary_push_and_past_confirmation():
             assert not q("PRAGMA foreign_key_check")
         finally:api.DATA,api.DB,api.today,api.now=original
     print("PASS: diary cascade both directions, past confirmation, undo, fixed completions, day boundaries, atomic failure, no new deadline, sync.")
+
+
+def test_journal_future_queue():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);share=base/"shared";share.mkdir()
+            clock=[dt.datetime(2031,8,1,12,0)]
+            api.today=lambda:clock[0].date().isoformat()
+            api.now=lambda:clock[0]
+            def use(n):
+                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            def act(a,**kw):
+                with contextlib.closing(api.connect()) as c,c:
+                    api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+            def q(sql,args=()):
+                with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+            def state(day):
+                with contextlib.closing(api.connect()) as c:return api.read_state(c,day)
+            def config(create=False):
+                result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=create))
+                assert not result["error"],result
+            def sync_now():
+                result=api.sync_request({"op":"now"})
+                assert not result["error"],result
+            def reject(i,day):
+                try:act("journal_future",id=i,day=day)
+                except ValueError:return
+                raise AssertionError("Invalid completion queued")
+            use("a")
+            d0=api.today()
+            act("task_add",category_id=1,title="completed before queue",planned=d0,priority="normal")
+            i=q("SELECT id FROM tasks")[0]["id"]
+            reject(i,d0)
+            act("complete",id=i)
+            old=q("SELECT completed_at FROM tasks WHERE id=?",(i,))
+            original_journal=q("SELECT * FROM daily WHERE task_id=?",(i,))
+            assert state(d0)["archive"][0]["future_state"] is None
+            clock[0]+=dt.timedelta(days=3)
+            day=api.today()
+            reject(i,day)
+            act("journal_future",id=i,day=d0)
+            assert state(d0)["archive"][0]["future_state"]=="pending"
+            assert state(d0)["daily"][0]["future_state"]=="pending"
+            assert q("SELECT completed_at FROM tasks WHERE id=?",(i,))==old
+            assert q("SELECT * FROM daily WHERE task_id=?",(i,))==original_journal
+            undo_count=q("SELECT COUNT(*) AS n FROM undo_log")
+            act("journal_future",id=i,day=d0)
+            assert q("SELECT COUNT(*) AS n FROM undo_log")==undo_count
+            act("undo")
+            assert state(d0)["archive"][0]["future_state"] is None
+            assert q("SELECT * FROM daily WHERE task_id=?",(i,))==original_journal
+            config(True);use("b");config()
+            use("a");act("journal_future",id=i,day=d0);sync_now()
+            use("b");sync_now()
+            assert state(d0)["archive"][0]["future_state"]=="pending"
+            assert not state(day)["tasks"]
+            act("future_reopen",id=i,day=day)
+            assert state(d0)["archive"][0]["future_state"]=="reopened"
+            assert q("SELECT completed_at FROM tasks WHERE id=?",(i,))==old
+            assert q("SELECT * FROM daily WHERE task_id=?",(i,))==original_journal
+            assert len(state(day)["tasks"])==1
+            reject(i,d0)
+            sync_now();use("a");sync_now()
+            assert state(d0)["archive"][0]["future_state"]=="reopened"
+            assert len(state(day)["tasks"])==1
+            assert not state("2031-08-02")["daily"] and not state("2031-08-03")["daily"]
+            # Diary completions can also be queued without enabling journal status editing.
+            act("category_add",name="Diary",diary=True)
+            cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+            act("task_add",category_id=cat,title="completed diary",planned=day,priority="normal",start_time="12:00",end_time="13:00")
+            k=q("SELECT id FROM tasks WHERE title='completed diary'")[0]["id"]
+            act("complete",id=k)
+            act("journal_future",id=k,day=day)
+            assert next(x for x in state(day)["archive"] if x["id"]==k)["future_state"]=="pending"
+            assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}] and not q("PRAGMA foreign_key_check")
+    finally:
+        api.DATA,api.DB,api.today,api.now=original
+    print("PASS: historical completion queue, idempotence, undo, diary, sync, preserved completion and no intervening rows.")
 
 if __name__=="__main__":
     test()
@@ -1205,3 +1285,5 @@ if __name__=="__main__":
     test_multiple_relocation_notices()
 
     test_diary_push_and_past_confirmation()
+
+    test_journal_future_queue()

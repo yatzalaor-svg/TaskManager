@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.2.1";
+const VERSION="6.2.2";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -223,7 +223,16 @@ function historyRow(t){
  const r=el("div","history-row journal-row history-"+(Object.hasOwn(statuses,t.status)?t.status:"pending"));
  const m=add(el("div","journal-main"),el("span","task-title",t.title),el("span","muted",priorities[t.priority]),t.start_time?el("span","schedule-time",`${t.start_time} – ${t.end_time}`):null);
  m.firstChild.title=t.title;
- const status=t.diary||(t.status==="completed"&&t.future_state==="reopened")?statusNode(t):btn(statusNode(t).textContent,()=>openJournalStatus(t),"journal-status-button "+(statuses[t.status]||statuses.pending)[1],"שינוי מצב טיפול");
+ const completed=t.status==="completed", canQueue=completed&&t.future_state!=="reopened";
+ const status=(!canQueue&&(t.diary||(completed&&t.future_state==="reopened")))?statusNode(t):btn(statusNode(t).textContent,async e=>{
+  if(canQueue&&e.ctrlKey){
+   if(t.future_state==="pending"){toast("המשימה כבר ברשימת ההמשך");return}
+   if(await action("journal_future",{id:t.task_id,day:t.day},viewDay))toast("המשימה נוספה לרשימת ההמשך בעתיד");
+   return;
+  }
+  if(!t.diary)openJournalStatus(t);
+  else toast("Ctrl + לחיצה: הוספה לרשימת ההמשך בעתיד");
+ },"journal-status-button "+(statuses[t.status]||statuses.pending)[1],canQueue?(t.diary?"Ctrl + לחיצה: הוספה לרשימת ההמשך בעתיד":"לחיצה רגילה: שינוי מצב טיפול. Ctrl + לחיצה: הוספה לרשימת ההמשך בעתיד"):"שינוי מצב טיפול");
  const side=add(el("div","journal-status"),status,t.event_at?el("span","muted","שעה: "+t.event_at.slice(11,16)):null);
  const remove=purgeButton(t.task_id);
  return add(r,m,side,btn("↺",()=>openTaskHistory(t),"journal-history","היסטוריית טיפול במשימה"),remove)

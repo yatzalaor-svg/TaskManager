@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.2.1"
+VERSION = "6.2.2"
 import sync_engine as sync
 import updates
 import subprocess
@@ -208,7 +208,7 @@ class SchedulePast(ValueError): pass
 
 def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=None):
     """Plan a diary insertion before applying any updates.
-    Manual adjacent appointments are valid; automatic moves leave a minute."""
+    Manual and automatic scheduling use identical half-open time intervals."""
     if not diary_category(c,cat):
         return None,None
     if not all(isinstance(v,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (start,end)) or start>=end:
@@ -230,29 +230,29 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
         return start,end
     duration=b-a
     def fits(x,y):
-        return 0<=x<y<1440 and all(y+1<=u or x>=v+1 for u,v,r in slots)
+        return 0<=x<y<1440 and all(y<=u or x>=v for u,v,r in slots)
     def plan(direction):
         if direction=="move_up":
-            y=min(x for x,_,_ in overlap)-1
+            y=min(x for x,_,_ in overlap)
             x=y-duration
             return (x,y,[]) if fits(x,y) else None
         if direction=="move_down":
-            x=max(y for _,y,_ in overlap)+1
+            x=max(y for _,y,_ in overlap)
             y=x+duration
             return (x,y,[]) if fits(x,y) else None
-        cursor=b+1 if direction=="down" else a-1
+        cursor=b if direction=="down" else a
         changes=[]
         for u,v,r in (slots if direction=="down" else reversed(slots)):
             if direction=="down":
                 if v<=a: continue
                 if u>=cursor: break
                 x,y=cursor,cursor+v-u
-                cursor=y+1
+                cursor=y
             else:
                 if u>=b: continue
                 if v<=cursor: break
                 x,y=cursor-(v-u),cursor
-                cursor=x-1
+                cursor=x
             if r["completed_at"] or x<0 or y>=1440:
                 return None
             changes.append((clock(x),clock(y),r["id"]))
@@ -483,8 +483,21 @@ def save_sounds(c,p):
         digest=hashlib.sha256(raw).hexdigest()
         c.execute("INSERT OR IGNORE INTO sounds VALUES (?,?,?)",(digest,name,raw))
         c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",("sound_"+k,digest))
+def journal_future_task(c,p):
+    day=dayval(p.get("day"))
+    r=c.execute("""SELECT t.* FROM tasks t JOIN daily d ON d.task_id=t.id
+        WHERE t.id=? AND d.day=? AND d.status='completed'
+        AND substr(t.completed_at,1,10)=d.day AND t.deleted_at IS NULL""",
+        (p.get("id"),day)).fetchone()
+    if not r:
+        raise ValueError("המשימה אינה מסומנת כהושלמה בתאריך זה. יש לרענן את היומן.")
+    if r["future_state"]=="reopened":
+        raise ValueError("משימת ההמשך כבר נפתחה.")
+    return r
+
 def dispatch(c,p):
     if p.get("action")=="undo": undo(c); rollover(c); return
+    if p.get("action")=="journal_future" and journal_future_task(c,p)["future_state"]=="pending": return
     if p.get("action")=="task_priority" and task(c,p.get("id"))["priority"]==p.get("priority"): return
     if p.get("action")=="journal_status" and p.get("status")==p.get("expected_status"):
         journal_status_edit(c,p,operating_day(c)); return
@@ -637,6 +650,9 @@ def act(c,p):
             if title!=r["title"]:
                 root=r["continuation_of"] or r["id"]
                 c.execute("UPDATE tasks SET title=? WHERE id=? OR continuation_of=?",(title,root,root))
+    elif a=="journal_future":
+        r=journal_future_task(c,p)
+        c.execute("UPDATE tasks SET future_state='pending' WHERE id=?",(r["id"],))
     elif a=="future_reopen":
         r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL AND future_state='pending'",(p.get("id"),)).fetchone()
         if not r: raise ValueError("המשימה כבר נפתחה להמשך או אינה ברשימה.")
