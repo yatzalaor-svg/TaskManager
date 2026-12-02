@@ -744,7 +744,7 @@ def test_diary_categories():
             except ValueError: return
             raise AssertionError("Invalid diary action accepted")
         def payload(title,start,end,day=None,category_id=None,**kw):
-            return dict(title=title,start_time=start,end_time=end,category_id=cat if category_id is None else category_id,planned=day or api.today(),priority=kw.get("priority","normal"),notes="")
+            return dict(title=title,start_time=start,end_time=end,category_id=cat if category_id is None else category_id,planned=day or api.today(),priority=kw.get("priority","normal"),notes="",confirm_past=True)
         def add(title,start,end,**kw):
             act("task_add",**payload(title,start,end,**kw))
             return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
@@ -829,7 +829,7 @@ def test_diary_overlap_policies():
                     assert not result["error"] and not result["conflicts"],result
                     return result
                 def add(title,start=None,end=None,category_id=None,notes=""):
-                    act("task_add",title=title,category_id=category_id if category_id is not None else cat,planned=day,priority="normal",notes=notes,start_time=start,end_time=end)
+                    act("task_add",title=title,category_id=category_id if category_id is not None else cat,planned=day,priority="normal",notes=notes,start_time=start,end_time=end,confirm_past=True)
                     return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
                 use("a");act("category_add",name="Diary",diary=True)
                 cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
@@ -916,7 +916,7 @@ def test_journal_status_edit():
             for i in (partial,continuation,removed):act("complete",id=i)
             act("category_add",name="Diary",diary=True)
             cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
-            diary=add("diary",cat,start_time="09:00",end_time="10:00")
+            diary=add("diary",cat,start_time="09:00",end_time="10:00",confirm_past=True)
             cfg(True);use("b");cfg()
             clock[0]+=dt.timedelta(days=3);td=api.today()
             use("a")
@@ -1071,7 +1071,7 @@ def test_multiple_relocation_notices():
                 assert not result["error"],result
                 return result
             def add(name,start,end):
-                act("task_add",title=name,category_id=cat,planned=day,priority="normal",start_time=start,end_time=end)
+                act("task_add",title=name,category_id=cat,planned=day,priority="normal",start_time=start,end_time=end,confirm_past=True)
             use("a");act("category_add",name="diary",diary=True);cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
             config(True);use("b");config()
             use("a");add("a1","08:00","09:00");add("a2","10:00","11:00")
@@ -1086,6 +1086,74 @@ def test_multiple_relocation_notices():
     finally:api.DATA,api.DB,api.today,api.now=original
     print("PASS: multi-task relocation count, notice on both devices, no repeat after dismissal.")
 
+
+
+def test_diary_push_and_past_confirmation():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp);share=base/"share";share.mkdir()
+        day="2030-01-10"
+        api.today=lambda:day
+        api.now=lambda:dt.datetime(2030,1,10,12,30)
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+        def reject(expected,fn):
+            try:fn()
+            except expected:return
+            raise AssertionError("Expected rejection: "+expected.__name__)
+        def create(title,start,end,**kw):
+            act("task_add",title=title,category_id=cat,planned=day,priority="normal",start_time=start,end_time=end,**kw)
+        def times():
+            return {r["title"]:(r["start_time"],r["end_time"]) for r in q("SELECT title,start_time,end_time FROM tasks WHERE category_id=?",(cat,))}
+        def sync_now():
+            result=api.sync_request({"op":"now"});assert not result["error"],result
+        try:
+            use("a");act("category_add",name="Diary",diary=True)
+            cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+            reject(api.SchedulePast,lambda:create("past","10:00","10:15"))
+            assert not times()
+            create("past","10:00","10:15",confirm_past=True)
+            create("A","13:00","13:30");create("B","13:30","14:00");create("C","14:45","15:15")
+            before=times()
+            reject(api.ScheduleConflict,lambda:create("new","13:15","13:45"))
+            assert times()==before
+            create("new","13:15","13:45",schedule_push="down")
+            after=times()
+            assert after=={"past":("10:00","10:15"),"A":("13:45","14:15"),"B":("14:15","14:45"),"C":("14:45","15:15"),"new":("13:15","13:45")},after
+            act("undo");assert times()==before
+            create("new","13:15","13:45",schedule_push="up")
+            assert times()["A"]==("12:15","12:45") and times()["B"]==("12:45","13:15"),times()
+            act("undo");assert times()==before
+            create("end","23:00","23:55")
+            before=times()
+            reject(api.ScheduleConflict,lambda:create("overflow","23:30","23:59",schedule_push="down"))
+            assert times()==before
+            create("start","00:05","00:25",confirm_past=True)
+            before=times()
+            reject(api.ScheduleConflict,lambda:create("underflow","00:10","00:30",confirm_past=True,schedule_push="up"))
+            assert times()==before
+            act("complete",id=q("SELECT id FROM tasks WHERE title='A'")[0]["id"])
+            reject(api.ScheduleConflict,lambda:create("fixed","13:15","13:25",schedule_push="down"))
+            assert times()==before
+            result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=True));assert not result["error"],result
+            use("b");result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=False));assert not result["error"],result
+            assert times()==before
+            use("a");create("new","13:45","14:15",schedule_push="down",deadline=day+"T23:59")
+            expected=times()
+            assert expected["B"]==("14:15","14:45") and expected["C"]==("14:45","15:15"),expected
+            assert q("SELECT deadline FROM tasks WHERE title='new'")==[{"deadline":None}]
+            sync_now();use("b");sync_now()
+            assert times()==expected,(times(),expected)
+            assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
+            assert not q("PRAGMA foreign_key_check")
+        finally:api.DATA,api.DB,api.today,api.now=original
+    print("PASS: diary cascade both directions, past confirmation, undo, fixed completions, day boundaries, atomic failure, no new deadline, sync.")
 
 if __name__=="__main__":
     test()
@@ -1106,3 +1174,5 @@ if __name__=="__main__":
     test_future_continuation_and_defaults()
     test_default_reminder_sound()
     test_multiple_relocation_notices()
+
+    test_diary_push_and_past_confirmation()

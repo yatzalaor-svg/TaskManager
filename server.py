@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.1.0"
+VERSION = "6.2.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -200,14 +200,48 @@ def category(c,i):
 def diary_category(c,i):
     r=c.execute("SELECT diary FROM categories WHERE id=?",(i,)).fetchone()
     return bool(r and r["diary"])
-def schedule_times(c,cat,day,start,end,exclude=None):
+class ScheduleConflict(ValueError): pass
+class SchedulePast(ValueError): pass
+
+def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=None):
+    """Validate a slot; optionally move overlapping slots in one transaction.
+    Completed appointments are fixed, and no appointment crosses midnight."""
     if not diary_category(c,cat):
         return None,None
     if not all(isinstance(v,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (start,end)) or start>=end:
         raise ValueError("יש להזין שעות התחלה וסיום תקינות באותו יום; שעת הסיום חייבת להיות מאוחרת משעת ההתחלה.")
-    if c.execute("""SELECT 1 FROM tasks WHERE category_id=? AND planned=? AND deleted_at IS NULL
-          AND start_time<? AND end_time>? AND id!=? LIMIT 1""",(cat,day,end,start,exclude or 0)).fetchone():
-        raise ValueError("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן באותו יום.")
+    if confirm_past is False and day+"T"+start < now().strftime("%Y-%m-%dT%H:%M"):
+        raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
+    if push not in (None,"down","up"):
+        raise ValueError("כיוון הזזה לא תקין")
+    group=c.execute("""SELECT id,start_time,end_time,completed_at FROM tasks
+        WHERE category_id=? AND planned=? AND deleted_at IS NULL AND id!=?
+        ORDER BY start_time,id""",(cat,day,exclude or 0)).fetchall()
+    if not any(r["start_time"]<end and r["end_time"]>start for r in group):
+        return start,end
+    if push is None:
+        raise ScheduleConflict("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן באותו יום.")
+    def minutes(t):
+        h,m=map(int,t.split(":")); return h*60+m
+    def clock(n): return f"{n//60:02d}:{n%60:02d}"
+    cursor=minutes(end if push=="down" else start)
+    changes=[]
+    for r in (group if push=="down" else reversed(group)):
+        a,b=minutes(r["start_time"]),minutes(r["end_time"])
+        if push=="down":
+            if b<=minutes(start): continue
+            if a>=cursor: break
+            x,y=cursor,cursor+b-a; cursor=y
+        else:
+            if a>=minutes(end): continue
+            if b<=cursor: break
+            x,y=cursor-(b-a),cursor; cursor=x
+        if r["completed_at"]:
+            raise ScheduleConflict("לא ניתן להזיז משימה שכבר הושלמה בכיוון זה. בחר כיוון אחר או שנה את השעות.")
+        if x<0 or y>=1440:
+            raise ScheduleConflict("אין מספיק מקום להזזה בכיוון זה בתוך אותו יום. בחר כיוון אחר או שנה את השעות.")
+        changes.append((clock(x),clock(y),r["id"]))
+    c.executemany("UPDATE tasks SET start_time=?,end_time=? WHERE id=?",changes)
     return start,end
 def snapshot(c,day):
     c.execute("""INSERT OR IGNORE INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,pos,category_pos)
@@ -536,7 +570,11 @@ def act(c,p):
             old=task(c,p.get("id"))
             if cat!=old["category_id"] and (diary_category(c,cat) or diary_category(c,old["category_id"])):
                 raise ValueError("לא ניתן להעביר משימה אל קטגוריית יומן או ממנה.")
-        start,end=schedule_times(c,cat,day,p.get("start_time"),p.get("end_time"),p.get("id") if a=="task_edit" else None)
+        # A past slot needs approval only when newly created or its schedule changes.
+        changed_slot=(a=="task_add" or (day,p.get("start_time"),p.get("end_time"))!=(old["planned"],old["start_time"],old["end_time"]))
+        start,end=schedule_times(c,cat,day,p.get("start_time"),p.get("end_time"),p.get("id") if a=="task_edit" else None,
+            push=p.get("schedule_push"),confirm_past=(p.get("confirm_past") is True) if changed_slot else None)
+        if diary_category(c,cat): deadline=old["deadline"] if a=="task_edit" else None
         if a=="task_add":
             c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token,start_time,end_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",(sync.uid(c,"tasks"),cat,title,notes,priority,day,deadline,next_pos(c,cat,day),stamp(),reminder,uuid.uuid4().hex if reminder else None,start,end))
         else:
@@ -959,6 +997,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     safe_log("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
             return self.reply(result)
+        except ScheduleConflict as e: return self.reply({"error":str(e),"code":"schedule_conflict"},409)
+        except SchedulePast as e: return self.reply({"error":str(e),"code":"schedule_past"},409)
         except CategoryInUse as e: return self.reply({"error":str(e),"code":"category_in_use","dates":e.days},409)
         except HistoryResetRequired as e: return self.reply({"error":str(e),"code":"history_reset_required"},409)
         except (ValueError,TypeError,KeyError,sqlite3.IntegrityError) as e: return self.reply({"error":str(e)},400)
