@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.2.2";
+const VERSION="6.2.3";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -38,7 +38,7 @@ async function request(url,body){
   if(!body&&r.headers.get("X-TaskManager-Version")&& !document.querySelector("dialog[open]"))location.replace(location.origin+"/");
   throw new Error("הגרסה השתנתה. סגור חלוניות פתוחות ורענן את הדף. שינוי שלא נשמר לא נרשם.");
  }
- const j=await r.json();if(!r.ok){const e=new Error(j.error||"שגיאת תקשורת");e.code=j.code;e.dates=j.dates;e.options=j.options;throw e}
+ const j=await r.json();if(!r.ok){const e=new Error(j.error||"שגיאת תקשורת");e.code=j.code;e.dates=j.dates;e.options=j.options;e.placement=j.placement;throw e}
  if((url.startsWith("/api/state")||url==="/api/action")&&j.version!==VERSION)throw new Error("גרסת הנתונים אינה תואמת");
  return j
 }
@@ -422,7 +422,49 @@ function showEditorFeedback(e,p,target,a){
  if(e.code==="schedule_conflict"){
   const labels={down:"דחוף משימות אחרות כלפי מטה",up:"דחוף משימות אחרות כלפי מעלה",move_down:"לשבץ משימה נוכחית כלפי מטה?",move_up:"לשבץ משימה נוכחית כלפי מעלה?"};
   for(const direction of e.options||[])if(Object.hasOwn(labels,direction))
-   box.append(btn(labels[direction],()=>retry({schedule_push:direction}),"small"));
+   box.append(btn(labels[direction],()=>retry({schedule_push:direction,schedule_position:null,schedule_layout:null}),"small"));
+  const placement=e.placement;
+  if(placement?.rows?.length){
+   const picker=el("section","schedule-picker");picker.hidden=true;
+   const dragButtons={};
+   const chooseDirection=direction=>{
+    picker.replaceChildren();picker.hidden=false;
+    for(const [key,b] of Object.entries(dragButtons))b.setAttribute("aria-pressed",String(key===direction));
+    const options=new Map(placement.candidates[direction].map(x=>[x.position,x]));
+    const instruction=el("p","schedule-picker-instruction","גרור את המשימה למיקום הרצוי או לחץ על שורת שיבוץ. השעות המוצעות מופיעות בכל מקום פנוי.");
+    const card=el("div","schedule-new-card","↕ "+p.title+" · "+p.start_time+" – "+p.end_time);
+    card.draggable=true;card.setAttribute("aria-label","גרירת המשימה החדשה");
+    const dragType="application/x-taskmanager-schedule";
+    let dragging=false;
+    card.ondragstart=ev=>{dragging=true;ev.dataTransfer.setData(dragType,direction);ev.dataTransfer.effectAllowed="move"};
+    card.ondragend=()=>{dragging=false;picker.querySelectorAll(".schedule-drop-active").forEach(x=>x.classList.remove("schedule-drop-active"))};
+    const list=el("div","schedule-picker-list");
+    const select=pos=>retry({schedule_push:direction,schedule_position:pos,schedule_layout:placement.layout});
+    for(let i=0;i<=placement.rows.length;i++){
+     const option=options.get(i);
+     const slot=btn(option?`שבץ כאן · ${option.start}–${option.end} · ${option.shifted?option.shifted+" משימות יוזזו":"ללא הזזת אחרות"}`:"אין אפשרות לשבץ כאן",()=>select(i),"schedule-drop-slot");
+     slot.disabled=!option;
+     if(option){
+      slot.ondragover=ev=>{if(!dragging)return;ev.preventDefault();ev.dataTransfer.dropEffect="move";slot.classList.add("schedule-drop-active")};
+      slot.ondragleave=()=>slot.classList.remove("schedule-drop-active");
+      slot.ondrop=ev=>{if(!dragging||ev.dataTransfer.getData(dragType)!==direction)return;ev.preventDefault();dragging=false;select(i)};
+     }
+     list.append(slot);
+     if(i<placement.rows.length){
+      const row=placement.rows[i],line=el("div","schedule-picker-row");
+      add(line,el("span","schedule-picker-name",row.title+(row.completed?" · הושלמה":"")),el("bdi","schedule-time",row.start+" – "+row.end));
+      list.append(line);
+     }
+    }
+    add(picker,instruction,card,list);
+   };
+   for(const [direction,label] of [["place_down","גרור לשיבוץ והזז השאר למטה"],["place_up","גרור לשיבוץ והזז השאר למעלה"]]){
+    if(!placement.candidates[direction]?.length)continue;
+    const button=btn(label,()=>chooseDirection(direction),"small schedule-placement-toggle");
+    button.setAttribute("aria-pressed","false");dragButtons[direction]=button;box.append(button);
+   }
+   box.append(picker);
+  }
  }
 }
 function nextReminderHour(base){

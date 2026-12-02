@@ -301,3 +301,16 @@ main{max-width:1440px;padding:12px 14px}
 .stats .stat-pending{color:#8b5c19}
 .reorder-blocked:not(:disabled){opacity:.6}
 #reorderDialog{max-width:min(440px,92vw)}
+
+/* 6.2.3: choose the exact insertion boundary without closing the editor. */
+#editorFeedback .schedule-picker{flex:1 0 100%;min-width:0;padding:6px 0;color:var(--text,#263746)}
+.schedule-picker-instruction{margin:0 0 6px;font-size:12px}
+.schedule-new-card{padding:6px 9px;border:1px solid #88b9a9;background:#e1f2eb;border-radius:5px;cursor:grab;color:#145c50;overflow-wrap:anywhere;margin-bottom:5px}
+.schedule-new-card:active{cursor:grabbing}
+.schedule-picker-list{display:grid;gap:3px;max-height:min(30vh,260px);overflow:auto;padding:2px}
+.schedule-picker-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 8px;background:#f0f4f6;border-radius:4px}
+.schedule-picker-name{min-width:0;overflow-wrap:anywhere}
+#editorFeedback .schedule-drop-slot{width:100%;border:1px dashed #87a99c;background:#fff;color:#145c50;padding:4px 6px;text-align:center;font-size:12px}
+#editorFeedback .schedule-drop-slot:disabled{opacity:.45}
+#editorFeedback .schedule-drop-active,#editorFeedback .schedule-drop-slot:hover:not(:disabled){background:#d6f0e2;border-color:#24665b}
+#editorFeedback .schedule-placement-toggle[aria-pressed="true"]{background:#d6ebe4;border-color:#24665b}

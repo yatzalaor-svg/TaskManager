@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.2.2"
+VERSION = "6.2.3"
 import sync_engine as sync
 import updates
 import subprocess
@@ -201,12 +201,13 @@ def diary_category(c,i):
     r=c.execute("SELECT diary FROM categories WHERE id=?",(i,)).fetchone()
     return bool(r and r["diary"])
 class ScheduleConflict(ValueError):
-    def __init__(self,message,options=()):
+    def __init__(self,message,options=(),placement=None):
         super().__init__(message)
         self.options=list(options)
+        self.placement=placement
 class SchedulePast(ValueError): pass
 
-def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=None):
+def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=None,position=None,layout=None):
     """Plan a diary insertion before applying any updates.
     Manual and automatic scheduling use identical half-open time intervals."""
     if not diary_category(c,cat):
@@ -215,9 +216,9 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
         raise ValueError("יש להזין שעות התחלה וסיום תקינות באותו יום; שעת הסיום חייבת להיות מאוחרת משעת ההתחלה.")
     if confirm_past is False and day+"T"+start < now().strftime("%Y-%m-%dT%H:%M"):
         raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
-    if push not in (None,"down","up","move_down","move_up"):
+    if push not in (None,"down","up","move_down","move_up","place_down","place_up"):
         raise ValueError("כיוון הזזה לא תקין")
-    group=c.execute("""SELECT id,start_time,end_time,completed_at FROM tasks
+    group=c.execute("""SELECT id,title,start_time,end_time,completed_at FROM tasks
         WHERE category_id=? AND planned=? AND deleted_at IS NULL AND id!=?
         ORDER BY start_time,id""",(cat,day,exclude or 0)).fetchall()
     def minutes(t):
@@ -226,12 +227,56 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
     a,b=minutes(start),minutes(end)
     slots=[(minutes(r["start_time"]),minutes(r["end_time"]),r) for r in group]
     overlap=[(x,y,r) for x,y,r in slots if x<b and y>a]
-    if not overlap:
+    if not overlap and push not in ("place_down","place_up"):
         return start,end
     duration=b-a
     def fits(x,y):
         return 0<=x<y<1440 and all(y<=u or x>=v for u,v,r in slots)
+    # A selected insertion boundary is anchored at the preceding slot's end
+    # (or the first slot's start when inserting at the top).
+    fingerprint=hashlib.sha256(json.dumps(
+        [cat,day,exclude,a,b,[(r["id"],u,v,bool(r["completed_at"])) for u,v,r in slots]],
+        separators=(",",":")).encode()).hexdigest()
+    def place(direction,i):
+        if type(i) is not int or not 0<=i<=len(slots) or not slots:
+            return None
+        anchor=slots[i-1][1] if i else slots[0][0]
+        x,y=(anchor,anchor+duration) if direction=="place_down" else (anchor-duration,anchor)
+        if not 0<=x<y<1440:
+            return None
+        changes=[]
+        cursor=y if direction=="place_down" else x
+        affected=slots[i:] if direction=="place_down" else reversed(slots[:i])
+        for u,v,r in affected:
+            if direction=="place_down":
+                if u>=cursor: break
+                nu,nv=cursor,cursor+v-u
+                cursor=nv
+            else:
+                if v<=cursor: break
+                nu,nv=cursor-(v-u),cursor
+                cursor=nu
+            if r["completed_at"] or nu<0 or nv>=1440:
+                return None
+            changes.append((clock(nu),clock(nv),r["id"]))
+        return x,y,changes
+    def placement():
+        candidates={}
+        for direction in ("place_down","place_up"):
+            candidates[direction]=[]
+            for i in range(len(slots)+1):
+                result=place(direction,i)
+                if result:
+                    x,y,changes=result
+                    candidates[direction].append({"position":i,"start":clock(x),"end":clock(y),"shifted":len(changes)})
+        return {"layout":fingerprint,"rows":[{"id":str(r["id"]),"title":r["title"],
+                 "start":clock(u),"end":clock(v),"completed":bool(r["completed_at"])} for u,v,r in slots],
+                "candidates":candidates}
     def plan(direction):
+        if direction in ("place_down","place_up"):
+            return place(direction,position) if layout==fingerprint else None
+        if not overlap:
+            return None
         if direction=="move_up":
             y=min(x for x,_,_ in overlap)
             x=y-duration
@@ -276,13 +321,15 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
                 candidate=plan(alone)
                 if candidate is not None: choices[alone]=candidate
     if push is None:
-        raise ScheduleConflict("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן באותו יום." if choices else
-            "שעות המשימה חופפות ואין מקום להזזה בתוך אותו יום. יש לשנות את השעות.",choices)
+        placements=placement()
+        available=choices or any(placements["candidates"].values())
+        raise ScheduleConflict("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן באותו יום." if available else
+            "שעות המשימה חופפות ואין מקום להזזה בתוך אותו יום. יש לשנות את השעות.",choices,placements)
     # Explicit push commands from compatible clients retain their meaning;
     # a move-only command never moves any existing appointment.
     result=plan(push)
     if result is None:
-        raise ScheduleConflict("לא ניתן לבצע את ההזזה בכיוון זה בתוך אותו יום. יש לבחור אפשרות אחרת או לשנות את השעות.",choices)
+        raise ScheduleConflict("השיבוץ אינו זמין עוד או שאין מקום להזזה בכיוון זה. יש לבחור מיקום אחר או לשנות את השעות.",choices,placement())
     x,y,changes=result
     if confirm_past is False and day+"T"+clock(x) < now().strftime("%Y-%m-%dT%H:%M"):
         raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
@@ -631,7 +678,7 @@ def act(c,p):
         # A past slot needs approval only when newly created or its schedule changes.
         changed_slot=(a=="task_add" or (day,p.get("start_time"),p.get("end_time"))!=(old["planned"],old["start_time"],old["end_time"]))
         start,end=schedule_times(c,cat,day,p.get("start_time"),p.get("end_time"),p.get("id") if a=="task_edit" else None,
-            push=p.get("schedule_push"),confirm_past=(p.get("confirm_past") is True) if changed_slot else None)
+            push=p.get("schedule_push"),position=p.get("schedule_position"),layout=p.get("schedule_layout"),confirm_past=(p.get("confirm_past") is True) if changed_slot else None)
         if diary_category(c,cat): deadline=old["deadline"] if a=="task_edit" else None
         if a=="task_add":
             c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token,start_time,end_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",(sync.uid(c,"tasks"),cat,title,notes,priority,day,deadline,next_pos(c,cat,day),stamp(),reminder,uuid.uuid4().hex if reminder else None,start,end))
@@ -1058,7 +1105,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     safe_log("Backup error:",repr(e)); result["backup_warning"]="השינוי נשמר, אך הגיבוי האוטומטי נכשל. יש לבדוק את מקום האחסון וליצור גיבוי ידני."
             return self.reply(result)
-        except ScheduleConflict as e: return self.reply({"error":str(e),"code":"schedule_conflict","options":e.options},409)
+        except ScheduleConflict as e: return self.reply({"error":str(e),"code":"schedule_conflict","options":e.options,"placement":e.placement},409)
         except SchedulePast as e: return self.reply({"error":str(e),"code":"schedule_past"},409)
         except CategoryInUse as e: return self.reply({"error":str(e),"code":"category_in_use","dates":e.days},409)
         except HistoryResetRequired as e: return self.reply({"error":str(e),"code":"history_reset_required"},409)

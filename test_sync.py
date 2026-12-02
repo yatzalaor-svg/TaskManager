@@ -1158,6 +1158,40 @@ def test_diary_push_and_past_confirmation():
             create("reverse","15:10","15:30",schedule_push="up")
             assert times()["isolated"]==("14:55","15:10"),times()
             act("undo");assert times()==before_reverse
+            # Selected insertion boundaries: reproduce screenshots 45/46.
+            act("category_add",name="Drag placement",diary=True)
+            cat=q("SELECT id FROM categories WHERE name='Drag placement'")[0]["id"]
+            for title,start,end in [("A","18:00","19:00"),("B","19:00","19:50"),("C","19:50","20:20"),("D","21:05","22:05")]:
+                create(title,start,end)
+            original_slots=times()
+            def layout_for_new():
+                try:create("drag new","18:30","19:30")
+                except api.ScheduleConflict as e:return e.placement
+                raise AssertionError("missing conflict")
+            for direction,index,wanted in [
+                ("place_down",1,{"A":("18:00","19:00"),"drag new":("19:00","20:00"),"B":("20:00","20:50"),"C":("20:50","21:20"),"D":("21:20","22:20")}),
+                ("place_up",1,{"A":("17:00","18:00"),"drag new":("18:00","19:00"),"B":("19:00","19:50"),"C":("19:50","20:20"),"D":("21:05","22:05")}),
+                ("place_up",3,{"A":("17:00","18:00"),"B":("18:00","18:50"),"C":("18:50","19:20"),"drag new":("19:20","20:20"),"D":("21:05","22:05")}),
+                ("place_down",3,{"A":("18:00","19:00"),"B":("19:00","19:50"),"C":("19:50","20:20"),"drag new":("20:20","21:20"),"D":("21:20","22:20")})]:
+                placement=layout_for_new()
+                option=next(x for x in placement["candidates"][direction] if x["position"]==index)
+                assert (option["start"],option["end"])==wanted["drag new"],option
+                reject(api.ScheduleConflict,lambda:create("drag new","18:30","19:30",schedule_push=direction,schedule_position=index,schedule_layout="stale"))
+                assert times()==original_slots
+                create("drag new","18:30","19:30",schedule_push=direction,schedule_position=index,schedule_layout=placement["layout"])
+                assert times()==wanted,(direction,index,times(),wanted)
+                act("undo");assert times()==original_slots
+            # Disallow moving a completed appointment. Recompute after state change.
+            placement=layout_for_new()
+            act("complete",id=q("SELECT id FROM tasks WHERE category_id=? AND title='A'",(cat,))[0]["id"])
+            reject(api.ScheduleConflict,lambda:create("drag new","18:30","19:30",schedule_push="place_up",schedule_position=1,schedule_layout=placement["layout"]))
+            placement=layout_for_new()
+            assert not any(x["position"]==1 for x in placement["candidates"]["place_up"])
+            act("undo");assert times()==original_slots
+            # Persist a chosen insertion and verify convergence below with all categories.
+            placement=layout_for_new()
+            create("drag new","18:30","19:30",schedule_push="place_down",schedule_position=3,schedule_layout=placement["layout"])
+            drag_cat=cat;drag_expected=times()
             cat=oldcat
             create("end","23:00","23:55")
             before=times()
@@ -1167,7 +1201,7 @@ def test_diary_push_and_past_confirmation():
             before=times()
             reject(api.ScheduleConflict,lambda:create("underflow","00:10","00:30",confirm_past=True,schedule_push="up"))
             assert times()==before
-            act("complete",id=q("SELECT id FROM tasks WHERE title='A'")[0]["id"])
+            act("complete",id=q("SELECT id FROM tasks WHERE category_id=? AND title='A'",(cat,))[0]["id"])
             reject(api.ScheduleConflict,lambda:create("fixed","13:15","13:25",schedule_push="down"))
             assert times()==before
             result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=True));assert not result["error"],result
@@ -1179,6 +1213,7 @@ def test_diary_push_and_past_confirmation():
             assert q("SELECT deadline FROM tasks WHERE title='new'")==[{"deadline":None}]
             sync_now();use("b");sync_now()
             assert times()==expected,(times(),expected)
+            cat=drag_cat;assert times()==drag_expected,(times(),drag_expected)
             assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
             assert not q("PRAGMA foreign_key_check")
         finally:api.DATA,api.DB,api.today,api.now=original
