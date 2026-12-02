@@ -1204,12 +1204,15 @@ def test_diary_push_and_past_confirmation():
             cat=oldcat
             create("end","23:00","23:55")
             before=times()
-            reject(api.ScheduleConflict,lambda:create("overflow","23:30","23:59",schedule_push="down"))
-            assert times()==before
+            create("overflow","23:30","23:59",schedule_push="down")
+            assert times()["end"]==("23:59","00:54"),times()
+            act("undo");assert times()==before
             create("start","00:05","00:25",confirm_past=True)
             before=times()
-            reject(api.ScheduleConflict,lambda:create("underflow","00:10","00:30",confirm_past=True,schedule_push="up"))
-            assert times()==before
+            create("underflow","00:10","00:30",confirm_past=True,schedule_push="up")
+            assert times()["start"]==("23:50","00:10"),times()
+            assert q("SELECT planned FROM tasks WHERE title='start'")==[{"planned":"2030-01-09"}]
+            act("undo");assert times()==before
             act("complete",id=q("SELECT id FROM tasks WHERE category_id=? AND title='A'",(cat,))[0]["id"])
             reject(api.ScheduleConflict,lambda:create("fixed","13:15","13:25",schedule_push="down"))
             assert times()==before
@@ -1308,6 +1311,83 @@ def test_journal_future_queue():
         api.DATA,api.DB,api.today,api.now=original
     print("PASS: historical completion queue, idempotence, undo, diary, sync, preserved completion and no intervening rows.")
 
+def test_overnight_diary():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp);share=root/"shared";share.mkdir()
+        d0,d1,d2="2032-05-10","2032-05-11","2032-05-12"
+        api.today=lambda:d0
+        api.now=lambda:dt.datetime(2032,5,10,12)
+        def use(n):
+            api.DATA=root/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+        def create(title,day,start,end,**kw):
+            act("task_add",category_id=cat,title=title,planned=day,priority="normal",start_time=start,end_time=end,**kw)
+        def slots():
+            return {r["title"]:(r["planned"],r["start_time"],r["end_time"]) for r in q("SELECT title,planned,start_time,end_time FROM tasks WHERE category_id=?",(cat,))}
+        def state(day):
+            with contextlib.closing(api.connect()) as c:return api.read_state(c,day)
+        def configure(make=False):
+            result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=make))
+            assert not result["error"],result
+        def sync_now():
+            result=api.sync_request(dict(op="now"));assert not result["error"],result
+        try:
+            use("a");act("category_add",name="Overnight",diary=True)
+            cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+            create("overnight",d0,"23:30","00:30")
+            assert [r["title"] for r in state(d0)["tasks"] if r["category_id"]==cat]==["overnight"]
+            assert not [r for r in state(d1)["tasks"] if r["category_id"]==cat]
+            try:create("next overlap",d1,"00:00","00:20")
+            except api.ScheduleConflict: pass
+            else:raise AssertionError("cross-midnight overlap accepted")
+            create("early",d1,"00:30","01:30")
+            create("later",d1,"01:30","02:30")
+            before=slots()
+            try:create("new",d0,"23:45","00:45")
+            except api.ScheduleConflict as e: placement=e.placement
+            else:raise AssertionError("missing conflict")
+            assert slots()==before
+            selected=next(r for r in placement["candidates"]["place_down"] if r["position"]==1)
+            assert (selected["day"],selected["start"],selected["end"])==(d1,"00:30","01:30"),selected
+            assert len(selected["changes"])==2
+            create("new",d0,"23:45","00:45",schedule_push="place_down",schedule_position=1,schedule_layout=placement["layout"])
+            assert slots()=={"overnight":(d0,"23:30","00:30"),"new":(d1,"00:30","01:30"),
+                "early":(d1,"01:30","02:30"),"later":(d1,"02:30","03:30")},slots()
+            assert {r["title"] for r in state(d1)["tasks"] if r["category_id"]==cat}=={"new","early","later"}
+            act("undo");assert slots()==before
+            # Cascade crosses two dates, moving a task's start date as well.
+            create("insert",d0,"23:00","23:45",schedule_push="down")
+            assert slots()["overnight"]==(d0,"23:45","00:45")
+            assert slots()["early"]==(d1,"00:45","01:45")
+            assert slots()["later"]==(d1,"01:45","02:45")
+            act("undo");assert slots()==before
+            create("full",d0,"23:00","00:30",schedule_push="down")
+            assert slots()["overnight"]==(d1,"00:30","01:30")
+            assert slots()["early"]==(d1,"01:30","02:30")
+            assert slots()["later"]==(d1,"02:30","03:30")
+            assert not q("SELECT d.* FROM daily d JOIN tasks t ON t.id=d.task_id WHERE t.title='overnight' AND d.day=?",(d0,))
+            expected=slots()
+            configure(True);use("b");configure()
+            assert slots()==expected,slots()
+            # Independently created cross-date conflicts use the same policy as other collisions.
+            create("remote",d2,"00:00","01:00")
+            use("a");create("local",d1,"23:30","00:30");sync_now()
+            use("b");sync_now();use("a");sync_now();use("b");sync_now()
+            for n in ("a","b"):
+                use(n)
+                pair=q("SELECT title,category_id,start_time,end_time FROM tasks WHERE title IN ('local','remote')")
+                assert len(pair)==2 and sum(r["category_id"]==cat for r in pair)==1,pair
+                assert sum(r["start_time"] is None for r in pair)==1,pair
+                assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}] and not q("PRAGMA foreign_key_check")
+        finally:api.DATA,api.DB,api.today,api.now=original
+    print("PASS: overnight tasks, date association, cross-day overlap, placement preview, cascade, undo, sync and cross-date conflict.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -1331,3 +1411,5 @@ if __name__=="__main__":
     test_diary_push_and_past_confirmation()
 
     test_journal_future_queue()
+
+    test_overnight_diary()

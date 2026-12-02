@@ -10,7 +10,7 @@ import uuid
 import secrets
 
 FORMAT = 1  # existing workspace manifest
-EVENT_FORMAT = 4  # old clients fail closed on packets from diary-capable versions
+EVENT_FORMAT = 5  # old clients fail closed on packets from diary-capable versions
 DEFAULT_CATEGORIES = ["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -100,7 +100,7 @@ def _flatten(entity, body):
         t=body["task"]
         special={"planned","completed_at","deleted_at","reminder_at","reminder_token","category_id","pos","start_time","end_time","future_state"}
         fields={("field",k):v for k,v in t.items() if k not in special}
-        fields[("location",)]=[t["category_id"],t["pos"],t.get("start_time"),t.get("end_time")]
+        fields[("location",)]=[t["category_id"],t["pos"],t.get("start_time"),t.get("end_time"),t["planned"] if t.get("start_time") is not None else None]
         fields[("reminder",)]=[t.get("reminder_at"),t.get("reminder_token")]
         fields[("planned",)]=t["planned"]
         fields[("terminal",)]=[t["completed_at"],t["deleted_at"],body.get("meta"),body.get("future"),t.get("future_state")]
@@ -123,10 +123,10 @@ def _inflate(entity, fields):
     if entity.startswith("category:"): return {k[1]:v for k,v in fields.items()}
     if not entity.startswith("task:"): return fields.get(("value",))
     t={k[1]:v for k,v in fields.items() if k[0]=="field"}
-    t["category_id"],t["pos"],start,end=fields[("location",)]
+    t["category_id"],t["pos"],start,end,slot_day=fields[("location",)]
     if start is not None or end is not None: t["start_time"],t["end_time"]=start,end
     t["reminder_at"],t["reminder_token"]=fields[("reminder",)]
-    t["planned"]=fields[("planned",)]
+    t["planned"]=slot_day if slot_day is not None else fields[("planned",)]
     t["completed_at"],t["deleted_at"],meta,future,flag=fields[("terminal",)]
     if t["completed_at"] and flag: t["future_state"]=flag
     daily=[]
@@ -459,29 +459,45 @@ def _relocation_version(c,entity,body):
     assert add_version(c,v)
     return v
 
+def diary_interval(day, start, end):
+    import re
+    if not all(isinstance(v,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (start,end)) or start==end:
+        raise ValueError("יש להזין שעות התחלה וסיום שונות ותקינות.")
+    def minutes(t):
+        h,m=map(int,t.split(":")); return h*60+m
+    base=dt.date.fromisoformat(day).toordinal()*1440
+    a,b=base+minutes(start),base+minutes(end)
+    return a,b+(1440 if b<a else 0)
+
+def diary_clock(value):
+    day,minute=divmod(value,1440)
+    return dt.date.fromordinal(day).isoformat(),f"{minute//60:02d}:{minute%60:02d}"
+
+def diary_slot(a,b):
+    day,start=diary_clock(a)
+    end_day,end=diary_clock(b)
+    return day,start,end,end_day
+
 def resolve_diary_overlaps(c):
     """Keep the preferred slots; move all overlapping losers into ordinary
     categories without deleting tasks, their histories, or existing notes."""
-    import re
     groups={}
     for r in c.execute("""SELECT t.*,k.diary FROM tasks t JOIN categories k ON k.id=t.category_id
               WHERE k.diary=1 OR t.start_time IS NOT NULL OR t.end_time IS NOT NULL
               ORDER BY t.category_id,t.planned,t.start_time,t.id"""):
-        a,b=r["start_time"],r["end_time"]
-        if not r["diary"] or not all(isinstance(v,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (a,b)) or a>=b:
-            raise ValueError("התקבלו שעות יומן לא תקינות בסנכרון.")
-        if not r["deleted_at"]: groups.setdefault((r["category_id"],r["planned"]),[]).append(dict(r))
+        if not r["diary"]: raise ValueError("התקבלו שעות יומן לא תקינות בסנכרון.")
+        a,b=diary_interval(r["planned"],r["start_time"],r["end_time"])
+        if not r["deleted_at"]: groups.setdefault(r["category_id"],[]).append((a,b,dict(r)))
     losers=[]
     for key,group in sorted(groups.items()):
         if len(group)<2: continue
-        # Avoid version graph lookups when the schedule already has no overlap.
-        if all(a["end_time"]<=b["start_time"] for a,b in zip(group,group[1:])): continue
-        ordered=sorted(group,key=lambda r:schedule_order(c,"task:"+str(r["id"]),{"task":r}),reverse=_policy(c)=="latest")
+        if all(a[1]<=b[0] for a,b in zip(group,group[1:])): continue
+        ordered=sorted(group,key=lambda x:schedule_order(c,"task:"+str(x[2]["id"]),{"task":x[2]}),reverse=_policy(c)=="latest")
         accepted=[]
-        for r in ordered:
-            if any(r["start_time"]<a["end_time"] and r["end_time"]>a["start_time"] for a in accepted):
+        for a,b,r in ordered:
+            if any(a<y and b>x for x,y,_ in accepted):
                 losers.append(r)
-            else: accepted.append(r)
+            else: accepted.append((a,b,r))
     if not losers: return
     cats=[dict(r) for r in c.execute("SELECT * FROM categories WHERE deleted=0 ORDER BY pos,id")]
     ordinary=[r for r in cats if not r["diary"]]
@@ -515,7 +531,7 @@ def resolve_diary_overlaps(c):
             dest=ordinary[0]; aggregate="MIN"; default=1; delta=-1
         pos=c.execute(f"""SELECT COALESCE({aggregate}(pos),?) FROM tasks WHERE category_id=? AND planned=? AND completed_at IS NULL AND deleted_at IS NULL""",
                       (default,dest["id"],r["planned"])).fetchone()[0]+delta
-        text=f"שעות יומן מקוריות: {r['start_time']}–{r['end_time']}"
+        text=f"שעות יומן מקוריות: {r['start_time']}–{r['end_time']}" + (" (עד למחרת)" if r["end_time"]<r["start_time"] else "")
         notes=r["notes"]+("\n" if r["notes"] else "")+text
         c.execute("UPDATE tasks SET category_id=?,pos=?,start_time=NULL,end_time=NULL,notes=? WHERE id=?",
                   (dest["id"],pos,notes,r["id"]))
@@ -599,6 +615,9 @@ def materialize(c):
                 c.execute("INSERT OR IGNORE INTO sounds VALUES (?,?,?)",(v["id"],v["name"],raw))
                 c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,v["id"]))
         else: raise ValueError("הגדרה לא מוכרת")
+    c.execute("""DELETE FROM daily WHERE status='pending' AND event_at IS NULL AND EXISTS
+        (SELECT 1 FROM tasks t JOIN categories k ON k.id=t.category_id
+         WHERE t.id=daily.task_id AND k.diary=1 AND t.planned<>daily.day)""")
     resolve_diary_overlaps(c)
     changed=cur!=records(c)
     if changed:
@@ -707,7 +726,7 @@ def read_packets(p,marker,known):
         i=f.stem.removeprefix("tm-event-")
         if i in known: continue
         raw=f.read_bytes(); packet=json.loads(raw)
-        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,3,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
+        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,3,4,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
         packets.append((i,hashlib.sha256(raw).hexdigest(),packet["versions"]))
     if marker["seed"] not in known and not any(i==marker["seed"] for i,_,_ in packets):
         raise ValueError("נתוני הפתיחה טרם הגיעו לתיקייה; יש להמתין לסנכרון הקבצים")

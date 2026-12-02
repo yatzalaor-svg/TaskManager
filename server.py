@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.2.4"
+VERSION = "6.3.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -211,38 +211,54 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
     """Plan a diary insertion before applying any updates.
     Manual and automatic scheduling use identical half-open time intervals."""
     if not diary_category(c,cat):
-        return None,None
-    if not all(isinstance(v,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (start,end)) or start>=end:
-        raise ValueError("יש להזין שעות התחלה וסיום תקינות באותו יום; שעת הסיום חייבת להיות מאוחרת משעת ההתחלה.")
+        return day,None,None
+    a,b=sync.diary_interval(day,start,end)
+    if b>=(dt.date.max.toordinal()+1)*1440: raise ValueError("תאריך הסיום מחוץ לטווח הנתמך.")
     if confirm_past is False and day+"T"+start < now().strftime("%Y-%m-%dT%H:%M"):
         raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
     if push not in (None,"down","up","move_down","move_up","place_down","place_up"):
         raise ValueError("כיוון הזזה לא תקין")
-    group=c.execute("""SELECT id,title,start_time,end_time,completed_at FROM tasks
-        WHERE category_id=? AND planned=? AND deleted_at IS NULL AND id!=?
-        ORDER BY start_time,id""",(cat,day,exclude or 0)).fetchall()
-    def minutes(t):
-        h,m=map(int,t.split(":")); return h*60+m
-    def clock(n): return f"{n//60:02d}:{n%60:02d}"
-    a,b=minutes(start),minutes(end)
-    slots=[(minutes(r["start_time"]),minutes(r["end_time"]),r) for r in group]
+    if push not in ("place_down","place_up"):
+        first_day=dt.date.fromordinal(max(dt.date.min.toordinal(),dt.date.fromisoformat(day).toordinal()-1)).isoformat()
+        last_day=dt.date.fromordinal(min(dt.date.max.toordinal(),b//1440)).isoformat()
+        nearby=c.execute("""SELECT planned,start_time,end_time FROM tasks
+            WHERE category_id=? AND deleted_at IS NULL AND id!=? AND planned BETWEEN ? AND ?""",
+            (cat,exclude or 0,first_day,last_day)).fetchall()
+        if not any(u<b and v>a for u,v in (sync.diary_interval(r["planned"],r["start_time"],r["end_time"]) for r in nearby)):
+            return day,start,end
+    group=c.execute("""SELECT id,title,planned,start_time,end_time,completed_at FROM tasks
+        WHERE category_id=? AND deleted_at IS NULL AND id!=?
+        ORDER BY planned,start_time,id""",(cat,exclude or 0)).fetchall()
+    slots=[(*sync.diary_interval(r["planned"],r["start_time"],r["end_time"]),r) for r in group]
+    base=dt.date.fromisoformat(day).toordinal()*1440
+    # Display slots on the selected date, including a carry-in from yesterday.
+    local=[i for i,(u,v,r) in enumerate(slots) if u<max(base+1440,b) and v>base]
+    first=local[0] if local else next((i for i,(u,v,r) in enumerate(slots) if u>=base),len(slots))
+    last=local[-1]+1 if local else first
+    def valid(x,y):
+        return dt.date.min.toordinal()*1440<=x<y<(dt.date.max.toordinal()+1)*1440 and y-x<1440
+    def slot_info(x,y):
+        d,st,en,ed=sync.diary_slot(x,y)
+        return {"day":d,"start":st,"end":en,"end_day":ed}
+    def change_info(x,y,r):
+        return {**slot_info(x,y),"id":str(r["id"])}
     overlap=[(x,y,r) for x,y,r in slots if x<b and y>a]
     if not overlap and push not in ("place_down","place_up"):
-        return start,end
+        return day,start,end
     duration=b-a
     def fits(x,y):
-        return 0<=x<y<1440 and all(y<=u or x>=v for u,v,r in slots)
+        return valid(x,y) and all(y<=u or x>=v for u,v,r in slots)
     # A selected insertion boundary is anchored at the preceding slot's end
     # (or the first slot's start when inserting at the top).
     fingerprint=hashlib.sha256(json.dumps(
         [cat,day,exclude,a,b,[(r["id"],u,v,bool(r["completed_at"])) for u,v,r in slots]],
         separators=(",",":")).encode()).hexdigest()
     def place(direction,i):
-        if type(i) is not int or not 0<=i<=len(slots) or not slots:
+        if type(i) is not int or not first<=i<=last or not local:
             return None
-        anchor=slots[i-1][1] if i else slots[0][0]
+        anchor=slots[i-1][1] if i>first else slots[first][0]
         x,y=(anchor,anchor+duration) if direction=="place_down" else (anchor-duration,anchor)
-        if not 0<=x<y<1440:
+        if not valid(x,y):
             return None
         changes=[]
         cursor=y if direction=="place_down" else x
@@ -256,26 +272,32 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
                 if v<=cursor: break
                 nu,nv=cursor-(v-u),cursor
                 cursor=nu
-            if r["completed_at"] or nu<0 or nv>=1440:
+            if r["completed_at"] or not valid(nu,nv):
                 return None
-            changes.append((clock(nu),clock(nv),r["id"]))
+            changes.append((nu,nv,r))
         return x,y,changes
     def placement():
         candidates={}
+        outside={}
         for direction in ("place_down","place_up"):
             candidates[direction]=[]
-            for i in range(len(slots)+1):
+            for i in range(first,last+1):
                 result=place(direction,i)
                 if result:
                     x,y,changes=result
-                    candidates[direction].append({"position":i,"start":clock(x),"end":clock(y),"shifted":len(changes),
-                        "changes":[{"id":str(task_id),"start":ns,"end":ne} for ns,ne,task_id in changes]})
-        return {"layout":fingerprint,"rows":[{"id":str(r["id"]),"title":r["title"],
-                 "start":clock(u),"end":clock(v),"completed":bool(r["completed_at"])} for u,v,r in slots],
+                    candidates[direction].append({"position":i-first,**slot_info(x,y),"shifted":len(changes),
+                        "changes":[change_info(u,v,r) for u,v,r in changes]})
+                    for u,v,r in changes:
+                        if r["planned"]!=day and all(r["id"]!=slots[j][2]["id"] for j in local):
+                            outside[r["id"]]=r
+        def row(u,v,r):
+            return {"id":str(r["id"]),"title":r["title"],**slot_info(u,v),"completed":bool(r["completed_at"])}
+        return {"layout":fingerprint,"day":day,"rows":[row(u,v,r) for u,v,r in slots[first:last]],
+                "outside_rows":[row(*sync.diary_interval(r["planned"],r["start_time"],r["end_time"]),r) for r in sorted(outside.values(),key=lambda r:(r["planned"],r["start_time"]))],
                 "candidates":candidates}
     def plan(direction):
         if direction in ("place_down","place_up"):
-            return place(direction,position) if layout==fingerprint else None
+            return place(direction,first+position) if layout==fingerprint and type(position) is int else None
         if not overlap:
             return None
         if direction=="move_up":
@@ -299,9 +321,9 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
                 if v<=cursor: break
                 x,y=cursor-(v-u),cursor
                 cursor=x
-            if r["completed_at"] or x<0 or y>=1440:
+            if r["completed_at"] or not valid(x,y):
                 return None
-            changes.append((clock(x),clock(y),r["id"]))
+            changes.append((x,y,r))
         return (a,b,changes)
     # On the open side, prefer moving the new appointment alone, if it fits.
     # On a genuinely obstructed side, keep the requested slot and push others.
@@ -324,18 +346,25 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
     if push is None:
         placements=placement()
         available=choices or any(placements["candidates"].values())
-        raise ScheduleConflict("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן באותו יום." if available else
-            "שעות המשימה חופפות ואין מקום להזזה בתוך אותו יום. יש לשנות את השעות.",choices,placements)
+        raise ScheduleConflict("שעות המשימה חופפות למשימה אחרת בקטגוריית היומן." if available else
+            "שעות המשימה חופפות ואין מקום להזזה בכיוון זה. יש לשנות את השעות.",choices,placements)
     # Explicit push commands from compatible clients retain their meaning;
     # a move-only command never moves any existing appointment.
     result=plan(push)
     if result is None:
         raise ScheduleConflict("השיבוץ אינו זמין עוד או שאין מקום להזזה בכיוון זה. יש לבחור מיקום אחר או לשנות את השעות.",choices,placement())
     x,y,changes=result
-    if confirm_past is False and day+"T"+clock(x) < now().strftime("%Y-%m-%dT%H:%M"):
+    new_day,new_start,new_end,_=sync.diary_slot(x,y)
+    if confirm_past is False and new_day+"T"+new_start < now().strftime("%Y-%m-%dT%H:%M"):
         raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
-    c.executemany("UPDATE tasks SET start_time=?,end_time=? WHERE id=?",changes)
-    return clock(x),clock(y)
+    for u,v,r in changes:
+        dest,st,en,_=sync.diary_slot(u,v)
+        if dest!=r["planned"]:
+            c.execute("DELETE FROM daily WHERE task_id=? AND day<>? AND status='pending' AND event_at IS NULL",(r["id"],dest))
+        c.execute("UPDATE tasks SET planned=?,start_time=?,end_time=? WHERE id=?",(dest,st,en,r["id"]))
+        if dest<=operating_day(c):
+            snapshot(c,dest)
+    return new_day,new_start,new_end
 def snapshot(c,day):
     c.execute("""INSERT OR IGNORE INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,pos,category_pos)
       SELECT ?,t.id,t.title,k.name,k.id,t.priority,t.deadline,'pending',t.pos,k.pos FROM tasks t JOIN categories k ON k.id=t.category_id
@@ -678,14 +707,16 @@ def act(c,p):
                 raise ValueError("לא ניתן להעביר משימה אל קטגוריית יומן או ממנה.")
         # A past slot needs approval only when newly created or its schedule changes.
         changed_slot=(a=="task_add" or (day,p.get("start_time"),p.get("end_time"))!=(old["planned"],old["start_time"],old["end_time"]))
-        start,end=schedule_times(c,cat,day,p.get("start_time"),p.get("end_time"),p.get("id") if a=="task_edit" else None,
+        day,start,end=schedule_times(c,cat,day,p.get("start_time"),p.get("end_time"),p.get("id") if a=="task_edit" else None,
             push=p.get("schedule_push"),position=p.get("schedule_position"),layout=p.get("schedule_layout"),confirm_past=(p.get("confirm_past") is True) if changed_slot else None)
         if diary_category(c,cat): deadline=old["deadline"] if a=="task_edit" else None
         if a=="task_add":
             c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token,start_time,end_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",(sync.uid(c,"tasks"),cat,title,notes,priority,day,deadline,next_pos(c,cat,day),stamp(),reminder,uuid.uuid4().hex if reminder else None,start,end))
         else:
             r=task(c,p.get("id"))
-            if day!=r["planned"]:
+            if day!=r["planned"] and diary_category(c,cat):
+                c.execute("DELETE FROM daily WHERE task_id=? AND day<>? AND status='pending' AND event_at IS NULL",(r["id"],day))
+            elif day!=r["planned"]:
                 # A new planned date supersedes all earlier journal entries for this task.
                 earlier=c.execute("SELECT 1 FROM daily WHERE task_id=? AND day<? LIMIT 1",(r["id"],day)).fetchone()
                 if earlier and p.get("confirm_history_reset") is not True:
@@ -708,7 +739,7 @@ def act(c,p):
         if day<td: raise ValueError("יש לבחור את היום הנוכחי או תאריך עתידי.")
         cat=r["category_id"]
         c.execute("UPDATE categories SET deleted=0 WHERE id=?",(cat,))
-        start,end=schedule_times(c,cat,day,r["start_time"],r["end_time"])
+        day,start,end=schedule_times(c,cat,day,r["start_time"],r["end_time"])
         # One immutable continuation ID per completed cycle, even if two
         # disconnected computers reopen the same completion independently.
         ident=2**52+int(hashlib.sha256(("TaskManager-continuation-v1:"+str(r["id"])).encode()).hexdigest()[:13],16)
@@ -743,7 +774,7 @@ def act(c,p):
             if not value: return None
             return (dt.datetime.fromisoformat(value)+delta).isoformat(timespec="seconds" if len(value)>16 else "minutes")
         deadline=shifted(r["deadline"]); reminder=shifted(r["reminder_at"])
-        start,end=schedule_times(c,r["category_id"],day,r["start_time"],r["end_time"])
+        day,start,end=schedule_times(c,r["category_id"],day,r["start_time"],r["end_time"])
         c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token,start_time,end_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (sync.uid(c,"tasks"),r["category_id"],r["title"],r["notes"],r["priority"],day,deadline,next_pos(c,r["category_id"],day),stamp(),reminder,uuid.uuid4().hex if reminder else None,start,end))
     elif a=="task_order":
@@ -850,6 +881,8 @@ def act(c,p):
         c.execute("UPDATE settings SET value=? WHERE key='near_hours'",(str(v),))
         save_sounds(c,p)
     else: raise ValueError("פעולה לא מוכרת")
+    if a in ("task_add","task_edit","task_duplicate","future_reopen") and diary_category(c,cat if a!="task_duplicate" else r["category_id"]) and day<td:
+        snapshot(c,day)
     refresh(c,td)
 
 def backup(path):

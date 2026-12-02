@@ -302,7 +302,7 @@ main{max-width:1440px;padding:12px 14px}
 .reorder-blocked:not(:disabled){opacity:.6}
 #reorderDialog{max-width:min(440px,92vw)}
 
-/* 6.2.4: choose the exact insertion boundary without closing the editor. */
+/* 6.3.0: choose the exact insertion boundary without closing the editor. */
 #editorFeedback .schedule-picker{flex:1 0 100%;min-width:0;padding:6px 0;color:var(--text,#263746)}
 .schedule-picker-instruction{margin:0 0 6px;font-size:12px}
 .schedule-new-card{padding:6px 9px;border:1px solid #88b9a9;background:#e1f2eb;border-radius:5px;cursor:grab;color:#145c50;overflow-wrap:anywhere;margin-bottom:5px}
@@ -315,7 +315,7 @@ main{max-width:1440px;padding:12px 14px}
 #editorFeedback .schedule-drop-active,#editorFeedback .schedule-drop-slot:hover:not(:disabled){background:#d6f0e2;border-color:#24665b}
 #editorFeedback .schedule-placement-toggle[aria-pressed="true"]{background:#d6ebe4;border-color:#24665b}
 
-/* 6.2.4: preview-only insertion, balanced actions and a single dialog scroll. */
+/* 6.3.0: preview-only insertion, balanced actions and a single dialog scroll. */
 #editor{max-height:90vh;max-height:90dvh}
 #editor:has(.schedule-conflict-feedback){width:min(1040px,calc(100% - 16px))}
 #editorFeedback.schedule-conflict-feedback{flex:1 0 100%;order:-1;justify-content:center;text-align:center;container-type:inline-size}

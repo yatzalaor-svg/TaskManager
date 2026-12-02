@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.2.4";
+const VERSION="6.3.0";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -197,7 +197,7 @@ function renderTask(t,j,len){
  up.disabled=!!t.diary||(!blocked&&j===0);down.disabled=!!t.diary||(!blocked&&j===len-1);
  if(blocked){up.classList.add("reorder-blocked");down.classList.add("reorder-blocked")}
  add(ac,rowIcon("duplicate",()=>openDuplicate(t),"שכפל משימה"),up,down,btn("עריכה",()=>openEditor(t),"small"),rowIcon("remove",e=>action(e.ctrlKey?"purge_task":"task_delete",{id:t.id,from_work:true}),t.priority==="waiting"?"הסרה רגילה: ללא רישום אם לא טופלה; אחרת כמו משימה רגילה. Ctrl + לחיצה: מחיקה לצמיתות":"הסרה רגילה: שמירה ביומן. Ctrl + לחיצה: מחיקה לצמיתות מכל הימים ומהארכיון"));
- return add(row,handle("task",t.id,t.priority,!!t.diary),main,t.diary?el("span","schedule-time",`${t.start_time} – ${t.end_time}`):null,ac)
+ return add(row,handle("task",t.id,t.priority,!!t.diary),main,t.diary?scheduleRange(t.start_time,t.end_time):null,ac)
 }
 function purgeButton(id){return btn("×",()=>action("purge_task",{id}),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון (לא ניתן לבטל)")}
 function openJournalStatus(t){
@@ -221,7 +221,7 @@ function openJournalStatus(t){
 }
 function historyRow(t){
  const r=el("div","history-row journal-row history-"+(Object.hasOwn(statuses,t.status)?t.status:"pending"));
- const m=add(el("div","journal-main"),el("span","task-title",t.title),el("span","muted",priorities[t.priority]),t.start_time?el("span","schedule-time",`${t.start_time} – ${t.end_time}`):null);
+ const m=add(el("div","journal-main"),el("span","task-title",t.title),el("span","muted",priorities[t.priority]),t.start_time?scheduleRange(t.start_time,t.end_time):null);
  m.firstChild.title=t.title;
  const completed=t.status==="completed", canQueue=completed&&t.future_state!=="reopened";
  const status=(!canQueue&&(t.diary||(completed&&t.future_state==="reopened")))?statusNode(t):btn(statusNode(t).textContent,async e=>{
@@ -418,8 +418,13 @@ const editorSave=()=>$("editForm").querySelector('button[type="submit"]');
 function clearEditorFeedback(){
  const box=$("editorFeedback");box.replaceChildren();box.hidden=true;box.classList.remove("schedule-conflict-feedback");editorPlacement=null;editorSave().disabled=false;
 }
-function scheduleRange(start,end){
- const range=el("bdi","schedule-time",start+" – "+end);range.dir="ltr";return range;
+function scheduleRange(start,end,day=null,endDay=null,referenceDay=null){
+ const dateLabel=d=>d.split("-").reverse().join("/");
+ const overnight=endDay&&day?endDay!==day:end<start;
+ const showDate=day&&referenceDay&&day!==referenceDay;
+ const left=(showDate?dateLabel(day)+" ":"")+start;
+ const right=(overnight&&day?dateLabel(endDay||shift(day,1))+" ":"")+end;
+ const range=el("bdi","schedule-time",left+" – "+right+(overnight&&!day?" (+1)":""));range.dir="ltr";if(overnight)range.title="שעת הסיום ביום הבא";return range;
 }
 function showEditorFeedback(e,p,target,a){
  clearEditorFeedback();
@@ -459,28 +464,36 @@ function showEditorFeedback(e,p,target,a){
      const changes=new Map(option.changes.map(x=>[x.id,x]));
      for(const [id,preview] of previewRows){
       const change=changes.get(id);preview.replaceChildren();preview.hidden=!change;
-      if(change)add(preview,el("span","","חדש: "),scheduleRange(change.start,change.end));
+      if(change)add(preview,el("span","","חדש: "),scheduleRange(change.start,change.end,change.day,change.end_day,placement.day));
      }
      for(const [i,slot] of slotButtons)slot.setAttribute("aria-pressed",String(i===pos));
-     summary.replaceChildren(el("span","","מיקום נבחר: "),scheduleRange(option.start,option.end),el("span",""," · "+option.shifted+" משימות יוזזו. לחץ על שמירה לביצוע."));
+     summary.replaceChildren(el("span","","מיקום נבחר: "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day),el("span",""," · "+option.shifted+" משימות יוזזו. לחץ על שמירה לביצוע."));
     };
     for(let i=0;i<=placement.rows.length;i++){
      const option=options.get(i);
      const slot=btn("",()=>select(i),"schedule-drop-slot");
      slot.disabled=!option;slot.setAttribute("aria-pressed","false");slotButtons.push([i,slot]);
      if(option){
-      add(slot,el("span","","שבץ כאן · "),scheduleRange(option.start,option.end));
+      add(slot,el("span","","שבץ כאן · "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day));
       slot.ondragover=ev=>{if(!dragging)return;ev.preventDefault();ev.dataTransfer.dropEffect="move";slot.classList.add("schedule-drop-active")};
       slot.ondragleave=()=>slot.classList.remove("schedule-drop-active");
       slot.ondrop=ev=>{if(!dragging||ev.dataTransfer.getData(dragType)!==direction)return;ev.preventDefault();dragging=false;slot.classList.remove("schedule-drop-active");select(i)};
-     }else slot.textContent="אין אפשרות לשבץ כאן בכיוון זה (גבולות היום או משימה שהושלמה)";
+     }else slot.textContent="אין אפשרות לשבץ כאן בכיוון זה (משימה שהושלמה או תאריך מחוץ לטווח)";
      list.append(slot);
      if(i<placement.rows.length){
       const row=placement.rows[i],line=el("div","schedule-picker-row");
       const preview=el("span","schedule-preview-time");preview.hidden=true;previewRows.set(row.id,preview);
-      const times=add(el("div","schedule-picker-times"),scheduleRange(row.start,row.end),preview);
+      const times=add(el("div","schedule-picker-times"),scheduleRange(row.start,row.end,row.day,row.end_day,placement.day),preview);
       add(line,el("span","schedule-picker-name",row.title+(row.completed?" · הושלמה":"")),times);
       list.append(line);
+     }
+    }
+    if(placement.outside_rows?.length){
+     list.append(el("p","schedule-picker-instruction","משימות בתאריכים נוספים שעשויות לזוז בעקבות השיבוץ:"));
+     for(const row of placement.outside_rows){
+      const preview=el("span","schedule-preview-time");preview.hidden=true;previewRows.set(row.id,preview);
+      const times=add(el("div","schedule-picker-times"),scheduleRange(row.start,row.end,row.day,row.end_day,placement.day),preview);
+      list.append(add(el("div","schedule-picker-row"),el("span","schedule-picker-name",row.title),times));
      }
     }
     add(picker,instruction,card,list,summary);
@@ -504,10 +517,17 @@ function localNow(){
  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 let reminderSuggestion=null;
+function updateOvernightHint(){
+ const a=$("startTime").value,b=$("endTime").value;
+ $("overnightHint").hidden=!(a&&b&&b<a);
+}
+$("startTime").addEventListener("input",updateOvernightHint);
+$("endTime").addEventListener("input",updateOvernightHint);
 function updateScheduleFields(){
  const diary=!!S.categories.find(k=>k.id===Number($("taskCat").value))?.diary;
  $("scheduleFields").hidden=!diary;$("deadlineFields").hidden=diary;$("deadlineTime").disabled=diary;
  for(const id of ["startTime","endTime"]){$(id).required=diary;$(id).disabled=!diary}
+ updateOvernightHint();
 }
 $("taskCat").onchange=updateScheduleFields;
 function openEditor(t=null,cat=null){if(!S)return;if(!S.categories.length){openCat();return}editTask=t;clearEditorFeedback();const s=$("taskCat");s.replaceChildren();S.categories.forEach(k=>{if(t&&k.id!==t.category_id&&(t.diary||k.diary))return;const o=el("option","",k.name);o.value=k.id;s.append(o)});s.value=t?t.category_id:cat||S.categories[0].id;$("editTitle").textContent=t?"עריכת משימה":"משימה חדשה";$("taskTitle").value=t?.title||"";$("taskPriority").value=t?.priority||"normal";$("taskNotes").value=t?.notes||"";planned=t?.planned||viewDay;deadline=t?.deadline?.slice(0,10)||"";$("deadlineTime").value=t?.deadline?.slice(11,16)||"23:59";reminder=t?.reminder_at?.slice(0,10)||"";reminderSuggestion=nextReminderHour(t?.created||localNow());$("reminderTime").value=t?.reminder_at?.slice(11,16)||reminderSuggestion.time;$("startTime").value=t?.start_time||"";$("endTime").value=t?.end_time||"";updateScheduleFields();editDates();$("editor").showModal();$("taskTitle").focus()}
