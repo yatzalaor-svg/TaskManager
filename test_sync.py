@@ -1176,6 +1176,15 @@ def test_diary_push_and_past_confirmation():
                 placement=layout_for_new()
                 option=next(x for x in placement["candidates"][direction] if x["position"]==index)
                 assert (option["start"],option["end"])==wanted["drag new"],option
+                ids={str(r["id"]):r["title"] for r in placement["rows"]}
+                predicted=dict(original_slots)
+                for change in option["changes"]:
+                    predicted[ids[change["id"]]]=(change["start"],change["end"])
+                predicted["drag new"]=(option["start"],option["end"])
+                assert predicted==wanted,(predicted,wanted)
+                assert option["shifted"]==len(option["changes"])
+                assert {x["position"] for x in placement["candidates"]["place_down"]}==set(range(5))
+                assert {x["position"] for x in placement["candidates"]["place_up"]}==set(range(5))
                 reject(api.ScheduleConflict,lambda:create("drag new","18:30","19:30",schedule_push=direction,schedule_position=index,schedule_layout="stale"))
                 assert times()==original_slots
                 create("drag new","18:30","19:30",schedule_push=direction,schedule_position=index,schedule_layout=placement["layout"])

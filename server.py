@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.2.3"
+VERSION = "6.2.4"
 import sync_engine as sync
 import updates
 import subprocess
@@ -268,7 +268,8 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
                 result=place(direction,i)
                 if result:
                     x,y,changes=result
-                    candidates[direction].append({"position":i,"start":clock(x),"end":clock(y),"shifted":len(changes)})
+                    candidates[direction].append({"position":i,"start":clock(x),"end":clock(y),"shifted":len(changes),
+                        "changes":[{"id":str(task_id),"start":ns,"end":ne} for ns,ne,task_id in changes]})
         return {"layout":fingerprint,"rows":[{"id":str(r["id"]),"title":r["title"],
                  "start":clock(u),"end":clock(v),"completed":bool(r["completed_at"])} for u,v,r in slots],
                 "candidates":candidates}

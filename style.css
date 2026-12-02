@@ -302,7 +302,7 @@ main{max-width:1440px;padding:12px 14px}
 .reorder-blocked:not(:disabled){opacity:.6}
 #reorderDialog{max-width:min(440px,92vw)}
 
-/* 6.2.3: choose the exact insertion boundary without closing the editor. */
+/* 6.2.4: choose the exact insertion boundary without closing the editor. */
 #editorFeedback .schedule-picker{flex:1 0 100%;min-width:0;padding:6px 0;color:var(--text,#263746)}
 .schedule-picker-instruction{margin:0 0 6px;font-size:12px}
 .schedule-new-card{padding:6px 9px;border:1px solid #88b9a9;background:#e1f2eb;border-radius:5px;cursor:grab;color:#145c50;overflow-wrap:anywhere;margin-bottom:5px}
@@ -314,3 +314,28 @@ main{max-width:1440px;padding:12px 14px}
 #editorFeedback .schedule-drop-slot:disabled{opacity:.45}
 #editorFeedback .schedule-drop-active,#editorFeedback .schedule-drop-slot:hover:not(:disabled){background:#d6f0e2;border-color:#24665b}
 #editorFeedback .schedule-placement-toggle[aria-pressed="true"]{background:#d6ebe4;border-color:#24665b}
+
+/* 6.2.4: preview-only insertion, balanced actions and a single dialog scroll. */
+#editor{max-height:90vh;max-height:90dvh}
+#editor:has(.schedule-conflict-feedback){width:min(1040px,calc(100% - 16px))}
+#editorFeedback.schedule-conflict-feedback{flex:1 0 100%;order:-1;justify-content:center;text-align:center;container-type:inline-size}
+.schedule-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:fit-content;max-width:100%;margin-inline:auto}
+.schedule-options button{white-space:normal;min-width:0;line-height:1.3}
+.schedule-options[data-count="1"]{grid-template-columns:1fr}
+@container (min-width: 880px){
+ .schedule-options{grid-template-columns:repeat(4,minmax(0,1fr))}
+ .schedule-options[data-count="2"]{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .schedule-options[data-count="3"]{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .schedule-options[data-count="1"]{grid-template-columns:1fr}
+}
+#editorFeedback .schedule-picker{text-align:right}
+.schedule-picker-list{max-height:none;overflow:visible}
+.schedule-new-card{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.schedule-picker-times{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:5px 14px}
+.schedule-time{direction:ltr;unicode-bidi:isolate}
+.schedule-preview-time{display:inline-flex;align-items:center;gap:4px;color:#a8540c;font-weight:600;white-space:nowrap}
+.schedule-preview-time .schedule-time{color:inherit}
+.schedule-preview-summary{margin:8px 0 0;color:#145c50;font-size:13px}
+#editorFeedback .schedule-drop-slot[aria-pressed="true"]{background:#d6ebe4;border:2px solid #24665b;font-weight:600}
+#editorFeedback .schedule-drop-slot .schedule-time{display:inline-block}
+@container (max-width: 400px){.schedule-options button{font-size:12px;padding:4px}}
