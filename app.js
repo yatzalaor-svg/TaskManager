@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.0.0";
+const VERSION="6.0.1";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -177,11 +177,31 @@ function renderTask(t,j,len){
  return add(row,handle("task",t.id,t.priority,!!t.diary),main,t.diary?el("span","schedule-time",`${t.start_time} – ${t.end_time}`):null,ac)
 }
 function purgeButton(id){return btn("×",()=>action("purge_task",{id}),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון (לא ניתן לבטל)")}
+function openJournalStatus(t){
+ const dlg=$("journalEditDialog"),choices=$("journalEditChoices");
+ const day=viewDay;
+ choices.replaceChildren();
+ for(const key of ["completed","partial","treated","pending","cancelled"]){
+  const current=key===t.status;
+  const b=btn(statuses[key][0],async()=>{
+   if(current){dlg.close();return}
+   if(busy)return;
+   for(const option of choices.children)option.disabled=true;
+   try{await action("journal_status",{id:t.task_id,day,status:key,expected_status:t.status},day,"journalEditDialog")}
+   finally{for(const option of choices.children)option.disabled=false}
+  },"journal-edit-option history-"+key+(current?" selected":""));
+  b.setAttribute("aria-pressed",String(current));
+  choices.append(b);
+ }
+ dlg.showModal();
+ (choices.querySelector(".selected")||choices.firstChild).focus();
+}
 function historyRow(t){
  const r=el("div","history-row journal-row history-"+(Object.hasOwn(statuses,t.status)?t.status:"pending"));
  const m=add(el("div","journal-main"),el("span","task-title",t.title),el("span","muted",priorities[t.priority]),t.start_time?el("span","schedule-time",`${t.start_time} – ${t.end_time}`):null);
  m.firstChild.title=t.title;
- const side=add(el("div","journal-status"),statusNode(t),t.event_at?el("span","muted","שעה: "+t.event_at.slice(11,16)):null);
+ const status=t.diary?statusNode(t):btn(statusNode(t).textContent,()=>openJournalStatus(t),"journal-status-button "+(statuses[t.status]||statuses.pending)[1],"שינוי מצב טיפול");
+ const side=add(el("div","journal-status"),status,t.event_at?el("span","muted","שעה: "+t.event_at.slice(11,16)):null);
  const remove=purgeButton(t.task_id);
  return add(r,m,side,btn("↺",()=>openTaskHistory(t),"journal-history","היסטוריית טיפול במשימה"),remove)
 }

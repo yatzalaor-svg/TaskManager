@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.0.0"
+VERSION = "6.0.1"
 import sync_engine as sync
 import updates
 import subprocess
@@ -261,8 +261,8 @@ def rows(c,sql,args=()): return [dict(r) for r in c.execute(sql,args)]
 def journal_rows(c,day):
     # Preserve historical status and metadata, while displaying the canonical
     # task title by ID (including after sync, undo, or restoration).
-    result=rows(c,"""SELECT d.*,t.title AS current_title,t.start_time,t.end_time FROM daily d
-        JOIN tasks t ON t.id=d.task_id WHERE d.day=?
+    result=rows(c,"""SELECT d.*,t.title AS current_title,t.start_time,t.end_time,k.diary AS diary FROM daily d
+        JOIN tasks t ON t.id=d.task_id JOIN categories k ON k.id=t.category_id WHERE d.day=?
         ORDER BY d.category_pos,CASE WHEN t.start_time IS NOT NULL THEN t.start_time END,d.pos,d.task_id""",(day,))
     for r in result: r["title"]=r.pop("current_title")
     return result
@@ -402,6 +402,8 @@ def save_sounds(c,p):
 def dispatch(c,p):
     if p.get("action")=="undo": undo(c); rollover(c); return
     if p.get("action")=="task_priority" and task(c,p.get("id"))["priority"]==p.get("priority"): return
+    if p.get("action")=="journal_status" and p.get("status")==p.get("expected_status"):
+        journal_status_edit(c,p,operating_day(c)); return
     if p.get("action")=="extended_day":
         # Mode switches must not rewind task snapshots or resurrect a prior mode on undo.
         value=p.get("day")
@@ -444,6 +446,58 @@ def purge_task_data(c,r,forget_reminder=True):
         c.execute("DELETE FROM reminder_delivered WHERE token=?",(r["reminder_token"],))
     c.execute("DELETE FROM tasks WHERE id=?",(i,))
 
+def journal_status_edit(c,p,td):
+    """Edit a recorded day, reopening an explicitly undone completion without
+    overwriting already recorded days or changing a duplicated task."""
+    i=p.get("id"); day=dayval(p.get("day")); status=p.get("status")
+    if day>td or status not in ("pending","partial","treated","completed","cancelled"):
+        raise ValueError("מצב טיפול או תאריך לא תקין")
+    row=c.execute("SELECT * FROM daily WHERE task_id=? AND day=?",(i,day)).fetchone()
+    r=c.execute("SELECT * FROM tasks WHERE id=?",(i,)).fetchone()
+    if not row or not r or diary_category(c,r["category_id"]):
+        raise ValueError("אפשר לשנות סיווג רק ברישום של משימה רגילה.")
+    if row["status"]!=p.get("expected_status"):
+        raise ValueError("מצב הטיפול השתנה. יש לרענן ולנסות שוב.")
+    if row["status"]==status: return
+    event=day+"T"+(now().strftime("%H:%M:%S") if day==today() else "23:59:59")
+    if status=="completed":
+        c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
+        set_completion(c,r,event)
+        return
+    reopening=bool(r["completed_at"] and r["completed_at"][:10]==day and row["status"]=="completed")
+    restoring_removed=bool(r["deleted_at"] and r["deleted_at"][:10]==day and row["status"]=="cancelled")
+    if reopening:
+        c.execute("UPDATE tasks SET completed_at=NULL,deleted_at=NULL WHERE id=?",(i,))
+        c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
+        # Only visible journal rows count as existing history. A prior
+        # completion-date adjustment may have hidden later rows; do not
+        # restore them as actual treatment when the user explicitly reopens.
+        # Undo and immutable sync versions retain the previous snapshot.
+        c.execute("DELETE FROM completion_future WHERE task_id=?",(i,))
+    if restoring_removed:
+        c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
+    if reopening or restoring_removed:
+        cat=r["category_id"]
+        c.execute("UPDATE categories SET deleted=0 WHERE id=?",(cat,))
+        k=category(c,cat)
+        pos=next_pos(c,cat,td)
+        c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(td,pos,i))
+        if status!="treated" and r["priority"]!="waiting":
+            d=dt.date.fromisoformat(day)+dt.timedelta(days=1)
+            end=dt.date.fromisoformat(td)
+            values=[]
+            while d<end:
+                values.append((d.isoformat(),i,r["title"],k["name"],cat,r["priority"],r["deadline"],pos,k["pos"]))
+                d+=dt.timedelta(days=1)
+            c.executemany("""INSERT OR IGNORE INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,pos,category_pos)
+                VALUES (?,?,?,?,?,?,?,'pending',?,?)""",values)
+    # Past removal is a historical classification. On today's live task it
+    # has the normal removal semantics, unless explicitly undoing completion.
+    if status=="cancelled" and day==td and not reopening and not restoring_removed and not r["completed_at"] and not r["deleted_at"] and r["planned"]==td:
+        c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,i))
+    c.execute("UPDATE daily SET status=?,event_at=? WHERE task_id=? AND day=?",
+              (status,None if status=="pending" else event,i,day))
+
 def act(c,p):
     a=p.get("action"); td=operating_day(c); pin=extended_day(c)
     if a=="category_add":
@@ -484,6 +538,8 @@ def act(c,p):
             if reminder and r["reminder_at"] and reminder==r["reminder_at"][:16]: reminder=r["reminder_at"]
             pos=r["pos"] if (cat,day)==(r["category_id"],r["planned"]) else next_pos(c,cat,day)
             c.execute("UPDATE tasks SET category_id=?,title=?,notes=?,priority=?,planned=?,deadline=?,pos=?,reminder_at=?,reminder_token=?,start_time=?,end_time=? WHERE id=?",(cat,title,notes,priority,day,deadline,pos,reminder,r["reminder_token"] if reminder==r["reminder_at"] else uuid.uuid4().hex if reminder else None,start,end,r["id"]))
+    elif a=="journal_status":
+        journal_status_edit(c,p,td)
     elif a=="task_priority":
         r=task(c,p.get("id"))
         priority=p.get("priority")

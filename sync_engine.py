@@ -100,8 +100,7 @@ def _flatten(entity, body):
         t=body["task"]
         special={"planned","completed_at","deleted_at","reminder_at","reminder_token","category_id","pos","start_time","end_time"}
         fields={("field",k):v for k,v in t.items() if k not in special}
-        if t.get("start_time") is not None or t.get("end_time") is not None: fields[("schedule",)]=[t.get("start_time"),t.get("end_time")]
-        fields[("location",)]=[t["category_id"],t["pos"]]
+        fields[("location",)]=[t["category_id"],t["pos"],t.get("start_time"),t.get("end_time")]
         fields[("reminder",)]=[t.get("reminder_at"),t.get("reminder_token")]
         fields[("planned",)]=t["planned"]
         fields[("terminal",)]=[t["completed_at"],t["deleted_at"],body.get("meta"),body.get("future")]
@@ -124,8 +123,8 @@ def _inflate(entity, fields):
     if entity.startswith("category:"): return {k[1]:v for k,v in fields.items()}
     if not entity.startswith("task:"): return fields.get(("value",))
     t={k[1]:v for k,v in fields.items() if k[0]=="field"}
-    if ("schedule",) in fields: t["start_time"],t["end_time"]=fields[("schedule",)]
-    t["category_id"],t["pos"]=fields[("location",)]
+    t["category_id"],t["pos"],start,end=fields[("location",)]
+    if start is not None or end is not None: t["start_time"],t["end_time"]=start,end
     t["reminder_at"],t["reminder_token"]=fields[("reminder",)]
     t["planned"]=fields[("planned",)]
     t["completed_at"],t["deleted_at"],meta,future=fields[("terminal",)]
@@ -305,6 +304,20 @@ def merge_body(c,entity,h,policy):
             if k[0]=="journal" and v is _MISSING: continue
             registers.setdefault(k,[]).append((i,v,auto))
     fields={k:pick(vals,force_latest=entity=="setting:sync_conflict_policy",key=k)[1] for k,vals in registers.items()}
+    # A concurrent edit of free-form notes must not erase the original
+    # diary hours when the selected location is a relocation. A subsequent
+    # (causal) user edit of those notes is intentionally respected.
+    if entity.startswith("task:"):
+        loc=("location",); notes=("field","notes")
+        if loc in registers and notes in registers:
+            li,lv,_=pick(registers[loc],key=loc)
+            ni,nv,_=pick(registers[notes],key=notes)
+            if by_id[li]["device"].startswith("diary-relocation:") and concurrent(li,ni) and isinstance(nv,str):
+                marker="שעות יומן מקוריות: "
+                chosen=body[li]["task"]["notes"]
+                line=next((line for line in reversed(chosen.splitlines()) if line.startswith(marker)),None)
+                if line and line not in nv.splitlines():
+                    fields[notes]=nv+("\n" if nv else "")+line
     # A winning explicit postponement/reset or terminal transition suppresses
     # pending rows introduced by a concurrent background rollover.
     if entity.startswith("task:"):
@@ -402,6 +415,128 @@ def insert(c,table,r):
     allowed={x[1] for x in c.execute("PRAGMA table_info("+table+")")}
     if not set(cols)<=allowed: raise ValueError("שדות סנכרון לא מוכרים")
     c.execute("INSERT INTO "+table+"("+",".join(cols)+") VALUES ("+",".join("?" for _ in cols)+")", [r[k] for k in cols])
+def _schedule_key(body):
+    if not isinstance(body,dict) or not isinstance(body.get("task"),dict): return None
+    t=body["task"]
+    return (t["category_id"],t["planned"],t.get("start_time"),t.get("end_time"))
+
+def schedule_order(c,entity,current):
+    """Timestamp of the user operation defining the current diary slot, not a
+    later note/status edit, export, or synthetic merge."""
+    revisions={r["id"]:r for r in c.execute("SELECT * FROM sync_versions WHERE entity=?",(entity,))}
+    reachable=set()
+    todo=[r["id"] for r in heads(c,entity)]
+    while todo:
+        i=todo.pop()
+        if i in reachable: continue
+        reachable.add(i)
+        todo.extend(json.loads(revisions[i]["parents"]))
+    target=_schedule_key(current)
+    exact=[]; parts=[]
+    for i in reachable:
+        r=revisions[i]
+        if _synthetic(r) or r["device"].endswith(":automatic"): continue
+        key=_schedule_key(json.loads(r["body"]))
+        if key is None: continue
+        parents=[_schedule_key(json.loads(revisions[p]["body"])) for p in json.loads(r["parents"])]
+        if parents and all(p==key for p in parents): continue
+        if key==target: exact.append(r)
+        # A slot assembled by field merge may have no single matching ancestor.
+        if any(key[j]==target[j] and (not parents or any(p is None or p[j]!=key[j] for p in parents)) for j in range(4)):
+            parts.append(r)
+    candidates=exact or parts or heads(c,entity)
+    return _order(max(candidates,key=_order))
+
+def _relocation_version(c,entity,body):
+    """Make a durable, repeatable operation rather than a local-only move."""
+    h=heads(c,entity)
+    parents=sorted(r["id"] for r in h)
+    at=max(h,key=_order)["at"] if h else "1970-01-01T00:00:00+00:00"
+    identity=dump(["diary-relocation-v1",entity,parents,body])
+    v=dict(id=hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32],
+           entity=entity,parents=parents,body=body,device="diary-relocation:v1",at=at)
+    assert add_version(c,v)
+    return v
+
+def resolve_diary_overlaps(c):
+    """Keep the preferred slots; move all overlapping losers into ordinary
+    categories without deleting tasks, their histories, or existing notes."""
+    import re
+    groups={}
+    for r in c.execute("""SELECT t.*,k.diary FROM tasks t JOIN categories k ON k.id=t.category_id
+              WHERE k.diary=1 OR t.start_time IS NOT NULL OR t.end_time IS NOT NULL
+              ORDER BY t.category_id,t.planned,t.start_time,t.id"""):
+        a,b=r["start_time"],r["end_time"]
+        if not r["diary"] or not all(isinstance(v,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",v) for v in (a,b)) or a>=b:
+            raise ValueError("התקבלו שעות יומן לא תקינות בסנכרון.")
+        if not r["deleted_at"]: groups.setdefault((r["category_id"],r["planned"]),[]).append(dict(r))
+    losers=[]
+    for key,group in sorted(groups.items()):
+        if len(group)<2: continue
+        # Avoid version graph lookups when the schedule already has no overlap.
+        if all(a["end_time"]<=b["start_time"] for a,b in zip(group,group[1:])): continue
+        ordered=sorted(group,key=lambda r:schedule_order(c,"task:"+str(r["id"]),{"task":r}),reverse=_policy(c)=="latest")
+        accepted=[]
+        for r in ordered:
+            if any(r["start_time"]<a["end_time"] and r["end_time"]>a["start_time"] for a in accepted):
+                losers.append(r)
+            else: accepted.append(r)
+    if not losers: return
+    cats=[dict(r) for r in c.execute("SELECT * FROM categories WHERE deleted=0 ORDER BY pos,id")]
+    ordinary=[r for r in cats if not r["diary"]]
+    versions=[]
+    if not ordinary:
+        # A shared deterministic ID prevents two devices from creating duplicate
+        # backup categories for the same workspace.
+        seed=dump(["diary-backup-v1",get(c,"workspace")])
+        ident=2**52+int(hashlib.sha256(seed.encode()).hexdigest()[:13],16)
+        entity="category:"+str(ident)
+        old=c.execute("SELECT * FROM categories WHERE id=?",(ident,)).fetchone()
+        if old and old["diary"]: raise ValueError("מזהה קטגוריית הגיבוי תפוס")
+        if old:
+            c.execute("UPDATE categories SET deleted=0 WHERE id=?",(ident,))
+        else:
+            c.execute("INSERT INTO categories(id,name,pos,deleted,diary) VALUES (?,?,?,0,0)",
+                      (ident,"קטגורית גיבוי",max((r["pos"] for r in cats),default=-1)+1))
+        k=dict(c.execute("SELECT * FROM categories WHERE id=?",(ident,)).fetchone())
+        k.pop("diary",None)
+        versions.append(_relocation_version(c,entity,k))
+        ordinary=[k]
+    by_id={r["id"]:r for r in cats}
+    # Stable ordering for multiple relocated tasks in a single materialization.
+    for r in sorted(losers,key=lambda r:(r["category_id"],r["planned"],r["start_time"],r["id"])):
+        source=by_id.get(r["category_id"]) or dict(c.execute("SELECT * FROM categories WHERE id=?",(r["category_id"],)).fetchone())
+        source_key=(source["pos"],source["id"])
+        preceding=[k for k in ordinary if (k["pos"],k["id"])<source_key]
+        if preceding:
+            dest=preceding[-1]; aggregate="MAX"; default=-1; delta=1
+        else:
+            dest=ordinary[0]; aggregate="MIN"; default=1; delta=-1
+        pos=c.execute(f"""SELECT COALESCE({aggregate}(pos),?) FROM tasks WHERE category_id=? AND planned=? AND completed_at IS NULL AND deleted_at IS NULL""",
+                      (default,dest["id"],r["planned"])).fetchone()[0]+delta
+        text=f"שעות יומן מקוריות: {r['start_time']}–{r['end_time']}"
+        notes=r["notes"]+("\n" if r["notes"] else "")+text
+        c.execute("UPDATE tasks SET category_id=?,pos=?,start_time=NULL,end_time=NULL,notes=? WHERE id=?",
+                  (dest["id"],pos,notes,r["id"]))
+        c.execute("UPDATE daily SET category_id=?,category_name=?,category_pos=?,pos=? WHERE task_id=?",
+                  (dest["id"],dest["name"],dest["pos"],pos,r["id"]))
+        saved=c.execute("SELECT payload FROM completion_future WHERE task_id=?",(r["id"],)).fetchone()
+        if saved:
+            history=json.loads(saved[0])
+            for row in history: row.update(category_id=dest["id"],category_name=dest["name"],category_pos=dest["pos"],pos=pos)
+            c.execute("UPDATE completion_future SET payload=? WHERE task_id=?",(json.dumps(history,ensure_ascii=False),r["id"]))
+        # The original immutable slot remains in the version history. Store the
+        # conversion itself as a version so later syncs cannot silently undo it.
+        body={"task":dict(c.execute("SELECT * FROM tasks WHERE id=?",(r["id"],)).fetchone()),
+              "daily":[dict(d) for d in c.execute("SELECT * FROM daily WHERE task_id=? ORDER BY day",(r["id"],))],
+              "meta":None,"future":None}
+        for field in ("start_time","end_time"): body["task"].pop(field,None)
+        for table,key in (("completion_meta","meta"),("completion_future","future")):
+            v=c.execute("SELECT * FROM "+table+" WHERE task_id=?",(r["id"],)).fetchone()
+            if v: body[key]=dict(v)
+        versions.append(_relocation_version(c,"task:"+str(r["id"]),body))
+    queue(c,versions)
+
 def materialize(c):
     """Apply complete selected task bundles atomically; no mixed completion history."""
     selected={}
@@ -461,20 +596,7 @@ def materialize(c):
                 c.execute("INSERT OR IGNORE INTO sounds VALUES (?,?,?)",(v["id"],v["name"],raw))
                 c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,v["id"]))
         else: raise ValueError("הגדרה לא מוכרת")
-    # Validate the combined schedule as well as individual imported tasks.
-    import re
-    previous={}
-    for r in c.execute("""SELECT t.*,k.diary FROM tasks t JOIN categories k ON k.id=t.category_id
-             WHERE k.diary=1 OR t.start_time IS NOT NULL OR t.end_time IS NOT NULL
-             ORDER BY t.category_id,t.planned,t.start_time,t.id"""):
-        a,b=r["start_time"],r["end_time"]
-        if not r["diary"] or not all(isinstance(x,str) and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]",x) for x in (a,b)) or a>=b:
-            raise ValueError("התקבלו שעות יומן לא תקינות בסנכרון.")
-        if r["deleted_at"]: continue
-        key=(r["category_id"],r["planned"])
-        if key in previous and a<previous[key][0]:
-            raise ValueError("נוצרה חפיפת שעות בין משימות יומן בסנכרון: "+previous[key][1]+" / "+r["title"]+". יש לשנות שעות באחד ממחשבי המקור ולסנכרן שוב.")
-        previous[key]=(b,r["title"])
+    resolve_diary_overlaps(c)
     changed=cur!=records(c)
     if changed:
         # Old full-database Undo snapshots could overwrite imported changes.

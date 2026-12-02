@@ -789,21 +789,159 @@ def test_diary_categories():
             sync_now();use("a");sync_now()
             assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(late,d0))==[{"status":"treated"}]
             assert q("SELECT planned FROM tasks WHERE id=?",(early,))==[{"planned":d0}]
-            # Concurrent overlapping creations are rejected transactionally, with
-            # both originals retained. Resolve by editing the time on its origin.
+            # Overlapping independent creations never stop synchronization.
             one=add("one","11:00","12:00")
             use("b");two=add("two","11:30","12:30");sync_now()
-            use("a");result=sync_now(False);assert "חפיפת" in result["error"],result
-            assert q("SELECT title FROM tasks WHERE id=?",(one,))==[{"title":"one"}]
-            assert not q("SELECT 1 FROM tasks WHERE id=?",(two,))
-            act("task_edit",id=one,**payload("one","10:00","11:00"))
-            sync_now();use("b");sync_now()
-            assert q("SELECT start_time FROM tasks WHERE id=?",(one,))==[{"start_time":"10:00"}]
-            assert q("SELECT start_time FROM tasks WHERE id=?",(two,))==[{"start_time":"11:30"}]
+            use("a");sync_now();use("b");sync_now();use("a");sync_now()
+            for n in ("a","b"):
+                use(n)
+                a=q("SELECT * FROM tasks WHERE id=?",(one,))[0]
+                b=q("SELECT * FROM tasks WHERE id=?",(two,))[0]
+                assert a["category_id"]!=cat and a["start_time"] is None and "11:00" in a["notes"] and "12:00" in a["notes"],a
+                assert b["category_id"]==cat and b["start_time"]=="11:30",b
             assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
             assert not q("PRAGMA foreign_key_check")
         finally:api.DATA,api.DB,api.today,api.now=original
-    print("PASS: diary order, required times, overlap checks, treatment, extended day, no carryover, sync and transactional overlap recovery.")
+    print("PASS: diary order, required times, overlap checks, treatment, extended day, no carryover, sync and automatic overlap relocation.")
+
+def test_diary_overlap_policies():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    try:
+        for policy,placement in (("latest","above"),("earliest","below"),("latest","backup")):
+            with tempfile.TemporaryDirectory() as tmp:
+                base=Path(tmp);share=base/"shared";share.mkdir()
+                day="2031-04-10"
+                api.today=lambda:day
+                api.now=lambda:dt.datetime.fromisoformat(day+"T12:00:00")
+                def use(n):
+                    api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+                def q(sql,args=()):
+                    with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+                def act(a,**kw):
+                    with contextlib.closing(api.connect()) as c,c:
+                        api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+                def config(create=False):
+                    result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create,conflict_policy=policy if create else None))
+                    assert not result["error"],result
+                def sync_now():
+                    result=api.sync_request({"op":"now"})
+                    assert not result["error"] and not result["conflicts"],result
+                def add(title,start=None,end=None,category_id=None,notes=""):
+                    act("task_add",title=title,category_id=category_id if category_id is not None else cat,planned=day,priority="normal",notes=notes,start_time=start,end_time=end)
+                    return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
+                use("a");act("category_add",name="Diary",diary=True)
+                cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+                if placement=="backup":
+                    for k in (1,2,3,4): act("category_delete",id=k)
+                    dest=None
+                elif placement=="above":
+                    dest=4;anchor=add("anchor",category_id=dest)
+                else:
+                    act("category_order",ids=[cat,1,2,3,4]);dest=1;anchor=add("anchor",category_id=dest)
+                config(True);use("b");config();use("c");config()
+                use("a");a=add("first","09:00","10:00",notes="first note")
+                use("b");b=add("second","09:30","10:30",notes="second note")
+                use("a")
+                # A newer priority edit must not make the earlier scheduling
+                # action win in latest mode.
+                act("task_priority",id=a,priority="high")
+                sync_now();use("b");sync_now();use("c");sync_now();use("a");sync_now();use("b");sync_now()
+                loser,winner=(a,b) if policy=="latest" else (b,a)
+                snapshots=[]
+                for n in ("a","b","c"):
+                    use(n)
+                    win=q("SELECT * FROM tasks WHERE id=?",(winner,))[0]
+                    lose=q("SELECT * FROM tasks WHERE id=?",(loser,))[0]
+                    assert win["category_id"]==cat and win["start_time"] is not None,win
+                    assert lose["start_time"] is None and lose["end_time"] is None,lose
+                    assert "שעות יומן מקוריות" in lose["notes"] and ("first note" if loser==a else "second note") in lose["notes"],lose
+                    if placement=="backup":
+                        backup=q("SELECT id,name FROM categories WHERE deleted=0 AND diary=0")
+                        assert len(backup)==1 and backup[0]["name"]=="קטגורית גיבוי",backup
+                        assert lose["category_id"]==backup[0]["id"]
+                    else:
+                        assert lose["category_id"]==dest,lose
+                        anchor_pos=q("SELECT pos FROM tasks WHERE id=?",(anchor,))[0]["pos"]
+                        assert (lose["pos"]>anchor_pos if placement=="above" else lose["pos"]<anchor_pos),lose
+                    assert q("SELECT category_id FROM daily WHERE task_id=?",(loser,))==[{"category_id":lose["category_id"]}]
+                    assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}] and not q("PRAGMA foreign_key_check")
+                    snapshots.append(q("SELECT * FROM tasks ORDER BY id"))
+                assert snapshots[0]==snapshots[1]==snapshots[2]
+                # Repeated sync and a later winner edit cannot silently move
+                # the saved ordinary task back into the diary category.
+                use("b");act("task_priority",id=winner,priority="low");sync_now()
+                use("a");sync_now()
+                assert q("SELECT start_time FROM tasks WHERE id=?",(loser,))==[{"start_time":None}]
+    finally: api.DATA,api.DB,api.today,api.now=original
+    print("PASS: diary overlap latest/earliest, actual scheduling timestamps, nearest ordinary category, first/last positions, backup category, three-device convergence.")
+
+def test_journal_status_edit():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);share=base/"shared";share.mkdir()
+            clock=[dt.date(2031,5,1)]
+            api.today=lambda:clock[0].isoformat()
+            api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,0))
+            def use(n):
+                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            def q(sql,args=()):
+                with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+            def act(a,**kw):
+                with contextlib.closing(api.connect()) as c,c:
+                    api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+            def change(i,day,old,new):
+                act("journal_status",id=i,day=day,expected_status=old,status=new)
+            def hist(i):
+                return [(r["day"],r["status"]) for r in q("SELECT day,status FROM daily WHERE task_id=? ORDER BY day",(i,))]
+            def add(title,category=1,**kw):
+                act("task_add",title=title,category_id=category,planned=api.today(),priority="normal",notes="",**kw)
+                return q("SELECT id FROM tasks WHERE title=?",(title,))[0]["id"]
+            def cfg(create=False):
+                result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=create))
+                assert not result["error"],result
+            def sync_now():
+                result=api.sync_request({"op":"now"});assert not result["error"],result
+            use("a")
+            d0=api.today()
+            partial=add("partial reopen");continuation=add("continuation reopen");removed=add("removed reopen")
+            for i in (partial,continuation,removed):act("complete",id=i)
+            act("category_add",name="Diary",diary=True)
+            cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+            diary=add("diary",cat,start_time="09:00",end_time="10:00")
+            cfg(True);use("b");cfg()
+            clock[0]+=dt.timedelta(days=3);td=api.today()
+            use("a")
+            change(partial,d0,"completed","partial")
+            assert hist(partial)==[(d0,"partial"),("2031-05-02","pending"),("2031-05-03","pending"),(td,"pending")]
+            act("undo");assert hist(partial)==[(d0,"completed")]
+            change(partial,d0,"completed","partial")
+            change(continuation,d0,"completed","treated")
+            assert hist(continuation)==[(d0,"treated"),(td,"pending")]
+            change(removed,d0,"completed","cancelled")
+            assert hist(removed)==[(d0,"cancelled"),("2031-05-02","pending"),("2031-05-03","pending"),(td,"pending")]
+            try:change(diary,d0,"pending","partial")
+            except ValueError:pass
+            else:raise AssertionError("Diary status edit accepted")
+            try:change(partial,d0,"completed","treated")
+            except ValueError:pass
+            else:raise AssertionError("Stale status edit accepted")
+            sync_now();use("b");sync_now()
+            assert hist(partial)==[(d0,"partial"),("2031-05-02","pending"),("2031-05-03","pending"),(td,"pending")]
+            assert hist(continuation)==[(d0,"treated"),(td,"pending")]
+            for i in (partial,continuation,removed):
+                assert q("SELECT planned,completed_at,deleted_at FROM tasks WHERE id=?",(i,))==[{"planned":td,"completed_at":None,"deleted_at":None}]
+            # Completing a historical row must replace that date and suppress
+            # subsequent rows; the same edit can be undone.
+            change(partial,"2031-05-02","pending","completed")
+            assert hist(partial)==[(d0,"partial"),("2031-05-02","completed")]
+            act("undo")
+            assert hist(partial)[-1]==(td,"pending")
+            assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}] and not q("PRAGMA foreign_key_check")
+    finally:api.DATA,api.DB,api.today,api.now=original
+    print("PASS: historical status choices, reopening with/without intervening pending days, removal classification, diary restriction, undo and sync.")
 
 if __name__=="__main__":
     test()
@@ -818,3 +956,5 @@ if __name__=="__main__":
     test_treatment_modes()
 
     test_diary_categories()
+    test_diary_overlap_policies()
+    test_journal_status_edit()

@@ -257,3 +257,12 @@ main{max-width:1440px;padding:12px 14px}
 #scheduleFields{grid-column:1/-1;grid-template-columns:1fr 1fr}
 #categoryDialog label.diary-checkbox{flex-direction:row;align-items:center;gap:7px}
 #categoryDialog label.diary-checkbox input{width:auto;margin:0}
+
+/* Journal status selection: same compact interaction as priority selection. */
+.journal-status-button{font:inherit;background:transparent;border:0;padding:0;cursor:pointer;text-align:right}
+.journal-status-button:hover{text-decoration:underline}
+#journalEditDialog{width:min(270px,calc(100% - 24px));padding:12px}
+#journalEditDialog h2{font-size:16px;margin:0 0 8px}
+#journalEditChoices{display:flex;flex-direction:column;gap:5px}
+#journalEditChoices .journal-edit-option{font-size:13px;padding:5px 8px;text-align:right}
+#journalEditChoices .selected{outline:2px solid #24665b;outline-offset:-2px;font-weight:bold}
