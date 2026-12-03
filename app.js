@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.3.3";
+const VERSION="6.4.0";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -21,12 +21,12 @@ const priorities={high:"דחוף",normal:"רגיל",low:"נמוכה",waiting:"ב
 const statuses={pending:["○ לא טופלה","pending"],partial:["◐ טופלה, טרם הושלמה","partial"],treated:["◑ טופל, נדרש המשך","continuation"],completed:["✓ הושלמה","done"],rescheduled:["↪ הועברה לתאריך אחר","muted"],cancelled:["− הוסרה","muted"]};
 const greg=new Intl.DateTimeFormat("he-IL",{calendar:"gregory",day:"2-digit",month:"2-digit",year:"numeric",timeZone:"UTC"});
 const heb=new Intl.DateTimeFormat("he-IL-u-ca-hebrew",{day:"numeric",month:"long",year:"numeric",timeZone:"UTC"});
-const weekday=new Intl.DateTimeFormat("he-IL",{weekday:"long",timeZone:"UTC"});
 function dateObj(d){return new Date(d+"T12:00:00Z")}
+function weekdayName(d){return ["יום ראשון","יום שני","יום שלישי","יום רביעי","יום חמישי","יום שישי","מוצאי שבת"][dateObj(d).getUTCDay()]}
 function manual(d){if(!d)return "";const [y,m,a]=d.split("-");return `${a}/${m}/${y}`}
 function gematria(n){if(!n)return "";let s="";for(const [v,l] of [[400,"ת"],[300,"ש"],[200,"ר"],[100,"ק"],[90,"צ"],[80,"פ"],[70,"ע"],[60,"ס"],[50,"נ"],[40,"מ"],[30,"ל"],[20,"כ"]])while(n>=v){s+=l;n-=v}if(n===15)s+="טו";else if(n===16)s+="טז";else{if(n>=10){s+="י";n-=10}if(n>0)s+="אבגדהוזחט"[n-1]}return s.length>1?s.slice(0,-1)+"״"+s.slice(-1):s+"׳"}
-function hebDate(d){const a=Object.fromEntries(heb.formatToParts(dateObj(d)).map(p=>[p.type,p.value]));const y=Number(a.year);if(!Number.isFinite(y)||y<1000||y>=10000)return heb.format(dateObj(d));return gematria(Number(a.day))+" ב"+a.month+" "+gematria(Math.floor(y/1000))+gematria(y%1000)}
-function fmt(d,withDay=false){if(!d)return "ללא תאריך";return (withDay?weekday.format(dateObj(d))+" · ":"")+hebDate(d)+" | "+manual(d)}
+function hebDate(d){const a=Object.fromEntries(heb.formatToParts(dateObj(d)).map(p=>[p.type,p.value]));const y=Number(a.year);if(!Number.isFinite(y)||y<1000||y>=10000)return heb.format(dateObj(d));return gematria(Number(a.day))+" ב"+a.month+" "+gematria(y%1000)}
+function fmt(d,withDay=false){if(!d)return "ללא תאריך";return (withDay?weekdayName(d)+" · ":"")+hebDate(d)+" | "+manual(d)}
 function fmtTime(t){return t?fmt(t.slice(0,10))+(t.length>10?" · "+t.slice(11,16):""):""}
 function shift(d,n){const x=dateObj(d);x.setUTCDate(x.getUTCDate()+n);return x.toISOString().slice(0,10)}
 function parseDate(v){const m=v.trim().match(/^(\d{1,2})[/.](\d{1,2})[/.](\d{4})$/);let d;if(m)d=`${m[3]}-${m[2].padStart(2,"0")}-${m[1].padStart(2,"0")}`;else if(/^\d{4}-\d{2}-\d{2}$/.test(v.trim()))d=v.trim();else return null;try{return d>="0001-01-01"&&dateObj(d).toISOString().slice(0,10)===d?d:null}catch{return null}}
@@ -107,7 +107,7 @@ function dropPriorityTask(id,target,after){
 function showReorderHint(){const d=$("reorderDialog");if(!d.open)d.showModal()}
 function statusNode(t,day=viewDay){let [label,cls]=statuses[t.status]||statuses.pending;if(t.status==="completed"&&t.future_state==="reopened")label="✓ הושלם, המשך בעתיד";if(t.status==="pending"&&day===S.today){label="○ ממתינה לטיפול";cls="pending"}const x=el("span",cls,label);if(["rescheduled","cancelled"].includes(t.status))x.textContent+=t.event_at?" · טופלה באותו יום":" · לא טופלה";return x}
 function dueNode(t){if(!t.deadline)return null;let delta=new Date(t.deadline)-new Date(S.server_now);let cls="deadline",prefix="מועד סיום";if(delta<=0){cls="overdue";prefix="⚠ עבר הזמן"}else if(delta<=S.near_hours*3600000){cls="near";prefix="הזמן מתקרב"}const x=el("span",cls);if(cls==="near"){const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");svg.setAttribute("class","hourglass-icon");const path=document.createElementNS(ns,"path");path.setAttribute("d","M5 2.5h10M5 17.5h10M6 3v2.2c0 2.1 2.7 3.3 4 4.8-1.3 1.5-4 2.7-4 4.8V17M14 3v2.2c0 2.1-2.7 3.3-4 4.8 1.3 1.5 4 2.7 4 4.8V17M8 15l2-2 2 2");path.setAttribute("fill","none");path.setAttribute("stroke","currentColor");path.setAttribute("stroke-width","1.5");path.setAttribute("stroke-linecap","round");path.setAttribute("stroke-linejoin","round");svg.append(path);x.append(svg)}x.append(document.createTextNode(prefix+": "+fmtTime(t.deadline)));return x}
-function render(){if(!S||stopped)return; renderSyncBadge(S.sync);renderRelocationNotice(S.sync);$("futureButton").hidden=tab!=="work";$("workVisibility").hidden=tab!=="work"||viewDay<S.today;$("futureButton").textContent="↻ "+S.archive.filter(t=>t.future_state==="pending").length;$("versionLabel").textContent=VERSION; $("extendDay").textContent=S.extended_day?weekday.format(dateObj(S.extended_day))+" "+hebDate(S.extended_day):"הארך יום";$("extendDay").classList.toggle("active",!!S.extended_day);$("extendDay").setAttribute("aria-pressed",String(!!S.extended_day));$("extendDay").removeAttribute("title");$("extendDay").dataset.hint=S.extended_day?"מצב יום ארוך פעיל: פעולות טיפול משויכות ליום זה. לחץ לסיום או Ctrl + לחיצה לבחירת תאריך.":"הארכת היום מעבר לחצות. Ctrl + לחיצה לבחירת תאריך קודם." ;$("archiveHeader").hidden=tab!=="archive"; $("todayLabel").textContent="היום: "+fmt(S.calendar_today||S.today,true);$("dateChoose").textContent=fmt(viewDay,true);$("dateBar").hidden=tab==="archive";$("stats").hidden=tab==="archive";$("archiveGrouping").hidden=tab!=="archive";$("journalStatusFilter").hidden=tab!=="history";$("newTask").hidden=tab!=="work"||viewDay<S.today;$("newCat").hidden=tab!=="work"||viewDay<S.today;$("workTab").classList.toggle("active",tab==="work");$("historyTab").classList.toggle("active",tab==="history");$("archiveTab").classList.toggle("active",tab==="archive");
+function render(){if(!S||stopped)return; renderSyncBadge(S.sync);renderRelocationNotice(S.sync);$("futureButton").hidden=tab!=="work";$("workVisibility").hidden=tab!=="work"||viewDay<S.today;$("futureButton").textContent="↻ "+S.archive.filter(t=>t.future_state==="pending").length;$("versionLabel").textContent=VERSION; $("extendDay").textContent=S.extended_day?weekdayName(S.extended_day)+" "+hebDate(S.extended_day):"הארך יום";$("extendDay").classList.toggle("active",!!S.extended_day);$("extendDay").setAttribute("aria-pressed",String(!!S.extended_day));$("extendDay").removeAttribute("title");$("extendDay").dataset.hint=S.extended_day?"מצב יום ארוך פעיל: פעולות טיפול משויכות ליום זה. לחץ לסיום או Ctrl + לחיצה לבחירת תאריך.":"הארכת היום מעבר לחצות. Ctrl + לחיצה לבחירת תאריך קודם." ;$("archiveHeader").hidden=tab!=="archive"; $("todayLabel").textContent="היום: "+fmt(S.calendar_today||S.today,true);$("dateChoose").textContent=fmt(viewDay,true);$("dateBar").hidden=tab==="archive";$("stats").hidden=tab==="archive";$("archiveGrouping").hidden=tab!=="archive";$("journalStatusFilter").hidden=tab!=="history";$("newTask").hidden=tab!=="work"||viewDay<S.today;$("newCat").hidden=tab!=="work"||viewDay<S.today;$("workTab").classList.toggle("active",tab==="work");$("historyTab").classList.toggle("active",tab==="history");$("archiveTab").classList.toggle("active",tab==="archive");
 const h=tab==="work"&&viewDay===S.today&&S.extended_day?S.action_daily:S.daily;let counts=h.reduce((r,t)=>(r[t.status]=(r[t.status]||0)+1,r),{});const stats=$("stats");stats.replaceChildren();if(viewDay>S.today){stats.textContent=`${S.tasks.length} משימות מתוכננות`}else{
   const entries=[["completed","הושלמו"],["partial","טרם הושלמו"],["treated","נדרש המשך"],["pending",viewDay===S.today?"ממתינות":"לא טופלו"]];
   entries.forEach(([key,label],i)=>{if(i)stats.append(document.createTextNode(" · "));stats.append(el("span","stat-"+statuses[key][1],`${counts[key]||0} ${label}`))});
@@ -345,7 +345,7 @@ function archiveGroupInfo(day,mode){
  if(mode==="day")return {key:day,label:fmt(day,true)};
  if(mode==="gregory")return {key:day.slice(0,7),label:calendarGreg.format(dateObj(day))};
  const h=Object.fromEntries(calendarHeb.formatToParts(dateObj(day)).map(p=>[p.type,p.value]));
- const y=Number(h.year);return {key:h.year+"-"+h.month,label:h.month+" "+gematria(Math.floor(y/1000))+gematria(y%1000)}
+ const y=Number(h.year);return {key:h.year+"-"+h.month,label:h.month+" "+gematria(y%1000)}
 }
 function renderArchive(c){
  const bar=el("div","archive-controls"), select=el("select");
@@ -463,7 +463,7 @@ function dateAllowed(d){return !!d&&(!dateMin||d>=dateMin)&&(!dateMax||d<=dateMa
 function showCalendar(){
  const panel=$("calendarPanel");panel.replaceChildren();
  const start=monthStart(calendarCursor),p=calendarParts(start);
- const heading=calendarMode==="hebrew"?p.month+" "+gematria(Math.floor(p.year/1000))+gematria(p.year%1000):calendarGreg.format(dateObj(start));
+ const heading=calendarMode==="hebrew"?p.month+" "+gematria(p.year%1000):calendarGreg.format(dateObj(start));
  const prev=btn("→",()=>{calendarCursor=shift(start,-1);showCalendar()},"","חודש קודם");
  const next=btn("←",()=>{calendarCursor=shift(start,35);showCalendar()},"","חודש הבא");
  add(panel,add(el("div","calendar-heading"),prev,el("strong","",heading),next));
@@ -644,7 +644,7 @@ $("editForm").onsubmit=e=>{e.preventDefault();if(editorPlacement){const selected
 function openCat(k=null){catId=k?.id||null;$("catHeading").textContent=k?"עריכת קטגוריה":"קטגוריה חדשה";$("catName").value=k?.name||"";$("catDiary").checked=!!k?.diary;$("catDiary").disabled=!!k;$("categoryDialog").showModal();$("catName").focus()}
 $("categoryForm").onsubmit=e=>{e.preventDefault();action(catId?"category_edit":"category_add",{id:catId,name:$("catName").value,diary:$("catDiary").checked},viewDay,"categoryDialog")};
 $("settingsBtn").onclick=()=>{
- if(!S)return;$("nearHours").value=S.near_hours;soundChanges={};
+ if(!S)return;$("nearHours").value=S.near_hours;$("rolloverFriday").checked=!!S.rollover_friday;$("rolloverSaturday").checked=!!S.rollover_saturday;soundChanges={};
  $("reminderStatus").textContent=S.reminder_status; $("syncSummary").textContent=syncMessage(S.sync);
  const box=$("soundFields");box.replaceChildren();
  for(const k of ["high","normal","low"]){
@@ -658,7 +658,7 @@ function encodeFile(file){return new Promise((resolve,reject)=>{const r=new File
 $("settingsForm").onsubmit=async e=>{
  e.preventDefault();const submit=e.submitter||$("settingsForm").querySelector('[type="submit"]');submit.disabled=true;
  try{const sounds={};for(const [k,f] of Object.entries(soundChanges))sounds[k]=f?await encodeFile(f):null;
- await action("settings",{near_hours:Number($("nearHours").value),sounds},viewDay,"settingsDialog")
+ await action("settings",{near_hours:Number($("nearHours").value),rollover_friday:$("rolloverFriday").checked,rollover_saturday:$("rolloverSaturday").checked,sounds},viewDay,"settingsDialog")
  }catch(err){alert("קריאת קובץ הצליל נכשלה: "+err.message)}finally{submit.disabled=false}
 };
 document.querySelectorAll("[data-close]").forEach(b=>b.onclick=()=>$(b.dataset.close).close());

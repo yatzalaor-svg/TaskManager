@@ -349,3 +349,7 @@ main{max-width:1440px;padding:12px 14px}
 .work-completed .journal-main{gap:6px}
 .work-completed-dot{flex:none;color:var(--muted);font-size:12px}
 .work-completed .work-completed-category{overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+
+/* Weekend carryover preferences */
+#settingsDialog label.rollover-check{flex-direction:row;align-items:center;gap:8px}
+#settingsDialog label.rollover-check input{width:auto;min-height:0;margin:0}

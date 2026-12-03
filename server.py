@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.3.3"
+VERSION = "6.4.0"
 import sync_engine as sync
 import updates
 import subprocess
@@ -402,6 +402,17 @@ def operating_day(c):
     return c.execute("SELECT value FROM settings WHERE key='last_day'").fetchone()[0] if extended_day(c) else today()
 def action_stamp(c):
     return (extended_day(c) or today())+"T"+now().strftime("%H:%M:%S")
+def rollover_options(c):
+    """Default to Sunday–Thursday; explicit plans on other days are valid."""
+    saved=dict(c.execute("SELECT key,value FROM settings WHERE key IN ('rollover_friday','rollover_saturday')"))
+    return {4: saved.get("rollover_friday")=="1", 5: saved.get("rollover_saturday")=="1"}
+
+def next_rollover_day(day, options):
+    d=dt.date.fromisoformat(day)+dt.timedelta(days=1)
+    while not options.get(d.weekday(),True):
+        d+=dt.timedelta(days=1)
+    return d.isoformat()
+
 def rollover(c):
     if sync.get(c,"joining"): return
     current=operating_day(c)
@@ -412,14 +423,16 @@ def rollover(c):
     if last<current: c.execute("DELETE FROM undo_log")
     earliest=c.execute("SELECT MIN(planned) FROM tasks WHERE "+active_sql()+" AND (category_id IN (SELECT id FROM categories WHERE diary=0) OR NOT EXISTS (SELECT 1 FROM daily d WHERE d.task_id=tasks.id AND d.day=tasks.planned))").fetchone()[0]
     if earliest and earliest<last: last=earliest
-    # Process each missed day, including days the program was closed.
+    # Visit every calendar day: explicitly scheduled weekend tasks still
+    # need snapshots and rollover, even when carryover *into* that day is off.
+    options=rollover_options(c)
     while last<current:
         snapshot(c,last)
-        nxt=(dt.date.fromisoformat(last)+dt.timedelta(days=1)).isoformat()
+        nxt=next_rollover_day(last,options)
         rows=c.execute("SELECT id,category_id FROM tasks WHERE planned<=? AND category_id IN (SELECT id FROM categories WHERE diary=0) AND "+active_sql()+" ORDER BY category_id,pos,id",(last,)).fetchall()
         for r in rows:
             c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(nxt,next_pos(c,r["category_id"],nxt),r["id"]))
-        last=nxt
+        last=(dt.date.fromisoformat(last)+dt.timedelta(days=1)).isoformat()
     c.execute("UPDATE settings SET value=? WHERE key='last_day'",(current,))
     refresh(c,current)
     prune_waiting_history(c)
@@ -459,9 +472,10 @@ def read_state(c,day):
     daily=journal_rows(c,day)
     archive=rows(c,"""SELECT t.*,COALESCE(d.category_name,k.name) category_name FROM tasks t JOIN categories k ON k.id=t.category_id
       LEFT JOIN daily d ON d.task_id=t.id AND d.day=substr(t.completed_at,1,10) AND d.status='completed' WHERE t.completed_at IS NOT NULL ORDER BY t.completed_at DESC,t.id DESC""")
+    options=rollover_options(c)
     days=rows(c,"""SELECT day, COUNT(*) total,SUM(status='treated') treated,SUM(status='partial') partial,SUM(status='completed') completed,
       SUM(status='pending') pending FROM daily GROUP BY day ORDER BY day DESC""")
-    return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=journal_rows(c,pin) if pin else daily,server_now=stamp(),day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
+    return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=journal_rows(c,pin) if pin else daily,server_now=stamp(),rollover_friday=options[4],rollover_saturday=options[5],day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
 
 # User actions are atomic; snapshots exclude immutable sound blobs and delivered reminders.
 UNDO_TABLES=("settings","categories","tasks","daily","completion_meta","completion_future")
@@ -871,9 +885,10 @@ def act(c,p):
         # A dialog can remain open across midnight.
         if r["planned"]<td and not diary_category(c,r["category_id"]):
             d=r["planned"]
+            options=rollover_options(c)
             while d<td:
                 snapshot(c,d)
-                d=(dt.date.fromisoformat(d)+dt.timedelta(days=1)).isoformat()
+                d=next_rollover_day(d,options)
                 c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(d,next_pos(c,r["category_id"],d),i))
     elif a=="completion_edit":
         r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL",(p.get("id"),)).fetchone()
@@ -888,6 +903,12 @@ def act(c,p):
         v=p.get("near_hours")
         if type(v) is not int or not 0<=v<=8760: raise ValueError("יש להזין מספר שעות שלם בין 0 ל-8760")
         c.execute("UPDATE settings SET value=? WHERE key='near_hours'",(str(v),))
+        for key in ("rollover_friday","rollover_saturday"):
+            if key in p:
+                if type(p[key]) is not bool: raise ValueError("הגדרת ימי עבודה לא תקינה")
+                previous=c.execute("SELECT value FROM settings WHERE key=?",(key,)).fetchone()
+                if p[key]!=(bool(previous and previous[0]=="1")):
+                    c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(key,"1" if p[key] else "0"))
         save_sounds(c,p)
     else: raise ValueError("פעולה לא מוכרת")
     if a in ("task_add","task_edit","task_duplicate","future_reopen") and diary_category(c,cat if a!="task_duplicate" else r["category_id"]) and day<td:

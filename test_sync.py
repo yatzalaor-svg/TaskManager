@@ -6,13 +6,21 @@ import shutil
 import server as api
 import sync_engine as eng
 
+def init_all_days():
+    """Legacy regression cases deliberately exercise seven-day rollover.
+    New default and configurable workdays are tested independently below."""
+    api.init()
+    with contextlib.closing(api.connect()) as c,c:
+        c.executemany("INSERT OR IGNORE INTO settings VALUES (?, '1')",
+                      [("rollover_friday",),("rollover_saturday",)])
+
 def test():
     with tempfile.TemporaryDirectory() as tmp:
         base=Path(tmp); share=base/"shared"; share.mkdir()
         def select(n):
             api.DATA=base/n; api.DB=api.DATA/"tasks.sqlite3"
         def use(n):
-            select(n); api.init()
+            select(n); init_all_days()
         def q(sql,args=()):
             with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
         def st():
@@ -77,7 +85,7 @@ def test_scheduled_treatment():
         api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
         def day(n): return (d0+dt.timedelta(days=n)).isoformat()
         def use(n):
-            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def q(sql,args=()):
             with contextlib.closing(api.connect()) as c:
                 return [dict(r) for r in c.execute(sql,args)]
@@ -162,7 +170,7 @@ def test_duplicate_task():
         api.today=lambda:"2030-01-10"
         api.now=lambda:dt.datetime(2030,1,10,12,30)
         def use(n):
-            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def q(sql,args=()):
             with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
         def act(a,**kw):
@@ -212,7 +220,7 @@ def test_install_order():
         with tempfile.TemporaryDirectory() as d:
             p=Path(d); one=p/"cloud-one"; two=p/"cloud-two"; one.mkdir(); two.mkdir()
             def select(n):
-                api.DATA=p/n; api.DB=api.DATA/"tasks.sqlite3"; api.init()
+                api.DATA=p/n; api.DB=api.DATA/"tasks.sqlite3"; init_all_days()
             def conf(path,create=False):
                 return api.sync_request(dict(op="configure",enabled=True,path=str(path),interval=60,startup=True,mode="auto",allow_create=create))
             select("second")
@@ -249,7 +257,7 @@ def test_automatic_midnight_resolution():
         api.today=lambda:clock[0].isoformat()
         api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
         def use(n):
-            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def sync():
             x=api.sync_request({"op":"now"})
             assert not x["error"] and not x["conflicts"],x
@@ -336,7 +344,7 @@ def test_field_level_merge():
         api.today=lambda:"2030-01-10"
         api.now=lambda:dt.datetime(2030,1,10,12,30)
         def use(n):
-            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def q(sql,args=()):
             with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
         def act(a,**kw):
@@ -462,7 +470,7 @@ def test_waiting_priority():
         api.today=lambda:clock[0].isoformat()
         api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
         def use(n):
-            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def q(sql,args=()):
             with contextlib.closing(api.connect()) as c: return [dict(r) for r in c.execute(sql,args)]
         def act(a,**kw):
@@ -579,7 +587,7 @@ def test_historical_titles():
         api.today=lambda:clock[0].isoformat()
         api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30,45))
         def use(name):
-            api.DATA=base/name; api.DB=api.DATA/"tasks.sqlite3"; api.init()
+            api.DATA=base/name; api.DB=api.DATA/"tasks.sqlite3"; init_all_days()
         def act(a,**kw):
             with contextlib.closing(api.connect()) as c,c:
                 api.rollover(c); api.sync_capture(c)
@@ -652,7 +660,7 @@ def test_treatment_modes():
         api.today=lambda:clock[0].isoformat()
         api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30,45))
         def use(name):
-            api.DATA=base/name; api.DB=api.DATA/"tasks.sqlite3"; api.init()
+            api.DATA=base/name; api.DB=api.DATA/"tasks.sqlite3"; init_all_days()
         def act(a,**kw):
             with contextlib.closing(api.connect()) as c,c:
                 api.rollover(c); api.sync_capture(c)
@@ -733,7 +741,7 @@ def test_diary_categories():
         api.today=lambda:clock[0].isoformat()
         api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
         def use(n):
-            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def q(sql,args=()):
             with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
         def act(a,**kw):
@@ -815,7 +823,7 @@ def test_diary_overlap_policies():
                 api.today=lambda:day
                 api.now=lambda:dt.datetime.fromisoformat(day+"T12:00:00")
                 def use(n):
-                    api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+                    api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
                 def q(sql,args=()):
                     with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
                 def act(a,**kw):
@@ -892,7 +900,7 @@ def test_journal_status_edit():
             api.today=lambda:clock[0].isoformat()
             api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,0))
             def use(n):
-                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
             def q(sql,args=()):
                 with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
             def act(a,**kw):
@@ -960,7 +968,7 @@ def test_future_continuation_and_defaults():
                 day="2031-06-01"; clock=[dt.datetime.fromisoformat(day+"T09:00:00")]
                 api.today=lambda:day;api.now=lambda:clock[0]
                 def use(n):
-                    api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+                    api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
                 def q(sql,args=()):
                     with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
                 def state():
@@ -1057,7 +1065,7 @@ def test_multiple_relocation_notices():
             api.today=lambda:day
             api.now=lambda:dt.datetime.fromisoformat(day+"T08:00:00")
             def use(n):
-                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
             def q(sql,args=()):
                 with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
             def act(a,**kw):
@@ -1097,7 +1105,7 @@ def test_diary_push_and_past_confirmation():
         api.today=lambda:day
         api.now=lambda:dt.datetime(2030,1,10,12,30)
         def use(n):
-            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def act(a,**kw):
             with contextlib.closing(api.connect()) as c,c:
                 api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
@@ -1264,7 +1272,7 @@ def test_journal_future_queue():
             api.today=lambda:clock[0].date().isoformat()
             api.now=lambda:clock[0]
             def use(n):
-                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+                api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
             def act(a,**kw):
                 with contextlib.closing(api.connect()) as c,c:
                     api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
@@ -1342,7 +1350,7 @@ def test_overnight_diary():
         api.today=lambda:d0
         api.now=lambda:dt.datetime(2032,5,10,12)
         def use(n):
-            api.DATA=root/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+            api.DATA=root/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
         def act(a,**kw):
             with contextlib.closing(api.connect()) as c,c:
                 api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
@@ -1410,6 +1418,106 @@ def test_overnight_diary():
         finally:api.DATA,api.DB,api.today,api.now=original
     print("PASS: overnight tasks, date association, cross-day overlap, placement preview, cascade, undo, sync and cross-date conflict.")
 
+
+def test_workday_rollover():
+    """Friday/Saturday independently enabled; manual plans and history survive."""
+    import datetime as dt
+    original=api.DATA,api.DB,api.today,api.now
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp);share=base/"shared";share.mkdir()
+        thu=dt.date(2030,1,10)
+        assert thu.weekday()==3
+        clock=[thu]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,30))
+        def day(n):return (thu+dt.timedelta(days=n)).isoformat()
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";api.init()
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c)
+                api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+        def advance(n):
+            clock[0]=thu+dt.timedelta(days=n)
+            with contextlib.closing(api.connect()) as c,c:api.rollover(c);api.sync_capture(c)
+        def add(name,n=0,priority="normal",cat=1,**kw):
+            act("task_add",title=name,category_id=cat,planned=day(n),priority=priority,notes="",deadline=None,reminder_at=None,**kw)
+            return q("SELECT id FROM tasks WHERE title=?",(name,))[0]["id"]
+        def planned(i):return q("SELECT planned FROM tasks WHERE id=?",(i,))[0]["planned"]
+        def journal(i):return [(r["day"],r["status"]) for r in q("SELECT day,status FROM daily WHERE task_id=? ORDER BY day",(i,))]
+        def settings(f,s):act("settings",near_hours=24,rollover_friday=f,rollover_saturday=s,sounds={})
+        def flags():
+            with contextlib.closing(api.connect()) as c:
+                state=api.read_state(c,api.today())
+                return state["rollover_friday"],state["rollover_saturday"]
+        def configure(create):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def sync_now():
+            x=api.sync_request({"op":"now"});assert not x["error"],x
+        try:
+            # Four combinations, including a program closed over the weekend.
+            for f,s in [(False,False),(True,False),(False,True),(True,True)]:
+                clock[0]=thu;use(f"combo-{f}-{s}")
+                assert flags()==(False,False)
+                if f or s:settings(f,s)
+                normal=add("normal");waiting=add("waiting",priority="waiting")
+                friday=add("manual friday",1);sat=add("manual saturday",2)
+                act("category_add",name="Diary",diary=True)
+                cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+                diary=add("manual diary",1,cat=cat,start_time="16:00",end_time="17:00")
+                advance(3)
+                assert planned(normal)==planned(friday)==planned(sat)==planned(waiting)==day(3)
+                assert journal(normal)==[(day(n),"pending") for n in [0]+([1] if f else [])+([2] if s else [])+[3]],journal(normal)
+                assert journal(friday)==[(day(n),"pending") for n in [1]+([2] if s else [])+[3]],journal(friday)
+                assert journal(sat)==[(day(2),"pending"),(day(3),"pending")]
+                assert journal(waiting)==[(day(3),"pending")]
+                assert planned(diary)==day(1) and journal(diary)==[(day(1),"pending")]
+                assert flags()==(f,s)
+                assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}] and not q("PRAGMA foreign_key_check")
+            # Turning on Friday after Thursday's transition does not pull a
+            # task back from Sunday. The next weekend observes the new flags.
+            clock[0]=thu;use("changes")
+            i=add("old")
+            advance(1);assert planned(i)==day(3) and journal(i)==[(day(0),"pending")]
+            settings(True,True)
+            assert planned(i)==day(3) and journal(i)==[(day(0),"pending")]
+            f=add("friday",1);advance(2)
+            assert planned(f)==day(2) and planned(i)==day(3)
+            settings(False,False)
+            assert planned(f)==day(2)
+            advance(3);assert journal(i)==[(day(0),"pending"),(day(3),"pending")]
+            assert journal(f)==[(day(1),"pending"),(day(2),"pending"),(day(3),"pending")]
+            advance(7);settings(True,False);advance(8)
+            assert planned(i)==day(8)
+            advance(9);assert planned(i)==day(10)
+            # Explicit Ctrl/Alt and manual planning are not automatic rollover.
+            clock[0]=thu;use("explicit")
+            i=add("ctrl");act("treated_next",id=i);assert planned(i)==day(1)
+            j=add("alt");act("treated_schedule",id=j,day=day(2),source_day=day(0));assert planned(j)==day(2)
+            advance(1);assert planned(i)==day(1) and planned(j)==day(2)
+            # Undo of a settings save is forward-only like any other save.
+            settings(True,True);act("undo");assert flags()==(False,False)
+            # Shared flags are independent sync entities; both edits merge.
+            clock[0]=thu;use("a");i=add("shared")
+            configure(True);use("b");configure(False);assert flags()==(False,False)
+            use("a");settings(True,False)
+            use("b");settings(False,True)
+            sync_now();use("a");sync_now();assert flags()==(True,True)
+            use("b");sync_now();assert flags()==(True,True)
+            use("a")
+            advance(1);assert planned(i)==day(1)
+            sync_now();use("b");sync_now();assert planned(i)==day(1)
+            advance(2);sync_now();use("a");sync_now();assert planned(i)==day(2)
+            settings(False,False);sync_now();use("b");sync_now()
+            assert flags()==(False,False) and planned(i)==day(2)
+            assert journal(i)==[(day(0),"pending"),(day(1),"pending"),(day(2),"pending")]
+            advance(3);sync_now();use("a");sync_now();assert planned(i)==day(3)
+        finally:api.DATA,api.DB,api.today,api.now=original
+    print("PASS: four workday combinations, explicit weekend plans, no retroactive change, settings undo, independent sync and weekend rollover.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -1435,3 +1543,5 @@ if __name__=="__main__":
     test_journal_future_queue()
 
     test_overnight_diary()
+
+    test_workday_rollover()

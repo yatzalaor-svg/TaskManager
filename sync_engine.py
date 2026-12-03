@@ -10,7 +10,7 @@ import uuid
 import secrets
 
 FORMAT = 1  # existing workspace manifest
-EVENT_FORMAT = 5  # old clients fail closed on packets from diary-capable versions
+EVENT_FORMAT = 6  # shared carryover settings; old clients fail closed
 DEFAULT_CATEGORIES = ["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -55,6 +55,9 @@ def records(c):
         elif r:
             s=c.execute("SELECT * FROM sounds WHERE id=?",(r[0],)).fetchone()
             if s: out["setting:"+k]={"id":s["id"],"name":s["name"],"data":base64.b64encode(s["data"]).decode("ascii")}
+    for k in ("rollover_friday","rollover_saturday"):
+        r=c.execute("SELECT value FROM settings WHERE key=?",(k,)).fetchone()
+        if r: out["setting:"+k]=r[0]
     r=c.execute("SELECT value FROM settings WHERE key='sync_conflict_policy'").fetchone()
     if r: out["setting:sync_conflict_policy"]=r[0]
     return out
@@ -604,6 +607,10 @@ def materialize(c):
             if v is None: v="24"
             if not 0<=int(v)<=8760: raise ValueError("ערך התרעה לא תקין")
             c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,str(v)))
+        elif k in ("rollover_friday","rollover_saturday"):
+            if v is None: c.execute("DELETE FROM settings WHERE key=?",(k,))
+            elif v in ("0","1"): c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,v))
+            else: raise ValueError("הגדרת ימי עבודה לא תקינה")
         elif k=="sync_conflict_policy":
             if v not in ("latest","earliest"): raise ValueError("העדפת סנכרון לא תקינה")
             c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,v))
@@ -684,7 +691,7 @@ def configure(c,p,data_dir):
         existing=[r[0] for r in c.execute("SELECT name FROM categories ORDER BY id")]
         if existing not in ([],DEFAULT_CATEGORIES,DEFAULT_CATEGORIES+["הוצאות קבלות"]): raise ValueError("במחשב זה קיימות קטגוריות מותאמות. יש להכין מסד ריק לאחר גיבוי.")
         c.execute("DELETE FROM undo_log"); c.execute("DELETE FROM categories")
-        c.execute("DELETE FROM settings WHERE key IN ('sound_high','sound_normal','sound_low')")
+        c.execute("DELETE FROM settings WHERE key IN ('sound_high','sound_normal','sound_low','rollover_friday','rollover_saturday')")
         put(c,"workspace",workspace)
         set_shadow(c,records(c))
         # Ignore default near-hours until seed has arrived. Block editing until successful first join.
@@ -726,7 +733,7 @@ def read_packets(p,marker,known):
         i=f.stem.removeprefix("tm-event-")
         if i in known: continue
         raw=f.read_bytes(); packet=json.loads(raw)
-        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,3,4,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
+        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,3,4,5,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
         packets.append((i,hashlib.sha256(raw).hexdigest(),packet["versions"]))
     if marker["seed"] not in known and not any(i==marker["seed"] for i,_,_ in packets):
         raise ValueError("נתוני הפתיחה טרם הגיעו לתיקייה; יש להמתין לסנכרון הקבצים")
