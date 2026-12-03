@@ -1121,13 +1121,29 @@ def test_diary_push_and_past_confirmation():
             create("past","10:00","10:15",confirm_past=True)
             create("A","13:00","13:30");create("B","13:30","14:00");create("C","14:45","15:15")
             before=times()
-            reject(api.ScheduleConflict,lambda:create("new","13:15","13:45"))
+            def preview(title,start,end):
+                try: create(title,start,end)
+                except api.ScheduleConflict as e: return e.placement
+                raise AssertionError("missing conflict preview")
+            def assert_direct(placement,direction,wanted,title):
+                opt=placement["direct"][direction]
+                ids={r["id"]:r["title"] for r in placement["rows"]+placement["outside_rows"]}
+                predicted=times()
+                for ch in opt["changes"]:
+                    predicted[ids[ch["id"]]]=(ch["start"],ch["end"])
+                predicted[title]=(opt["start"],opt["end"])
+                assert predicted==wanted,(predicted,wanted)
+            placement=preview("new","13:15","13:45")
             assert times()==before
-            create("new","13:15","13:45",schedule_push="down")
+            assert_direct(placement,"down",{"past":("10:00","10:15"),"A":("13:45","14:15"),"B":("14:15","14:45"),"C":("14:45","15:15"),"new":("13:15","13:45")},"new")
+            assert_direct(placement,"up",dict(before,A=("12:15","12:45"),B=("12:45","13:15"),new=("13:15","13:45")),"new")
+            reject(api.ScheduleConflict,lambda:create("new","13:15","13:45",schedule_push="down",schedule_layout="stale"))
+            assert times()==before
+            create("new","13:15","13:45",schedule_push="down",schedule_layout=placement["layout"])
             after=times()
             assert after=={"past":("10:00","10:15"),"A":("13:45","14:15"),"B":("14:15","14:45"),"C":("14:45","15:15"),"new":("13:15","13:45")},after
             act("undo");assert times()==before
-            create("new","13:15","13:45",schedule_push="up")
+            create("new","13:15","13:45",schedule_push="up",schedule_layout=placement["layout"])
             assert times()["A"]==("12:15","12:45") and times()["B"]==("12:45","13:15"),times()
             act("undo");assert times()==before
             # Screenshot regression: 19:21–21:40 hits only the end of the new slot.
@@ -1140,7 +1156,10 @@ def test_diary_push_and_past_confirmation():
             try:create("screenshot","19:21","21:40")
             except api.ScheduleConflict as e: assert set(e.options)=={"down","move_up"},e.options
             else: raise AssertionError("missing conflict")
-            create("screenshot","19:21","21:40",schedule_push="move_up")
+            placement=preview("screenshot","19:21","21:40")
+            assert_direct(placement,"move_up",dict(screenshot_before,screenshot=("19:18","21:37")),"screenshot")
+            assert times()==screenshot_before
+            create("screenshot","19:21","21:40",schedule_push="move_up",schedule_layout=placement["layout"])
             assert times()==dict(screenshot_before,screenshot=("19:18","21:37")),times()
             act("undo");assert times()==screenshot_before
             create("screenshot","19:21","21:40",schedule_push="down")
@@ -1152,7 +1171,10 @@ def test_diary_push_and_past_confirmation():
             try:create("reverse","15:10","15:30")
             except api.ScheduleConflict as e: assert set(e.options)=={"up","move_down"},e.options
             else: raise AssertionError("missing reverse conflict")
-            create("reverse","15:10","15:30",schedule_push="move_down")
+            placement=preview("reverse","15:10","15:30")
+            assert_direct(placement,"move_down",dict(before_reverse,reverse=("15:15","15:35")),"reverse")
+            assert times()==before_reverse
+            create("reverse","15:10","15:30",schedule_push="move_down",schedule_layout=placement["layout"])
             assert times()==dict(before_reverse,reverse=("15:15","15:35")),times()
             act("undo");assert times()==before_reverse
             create("reverse","15:10","15:30",schedule_push="up")

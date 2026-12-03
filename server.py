@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.3.0"
+VERSION = "6.3.1"
 import sync_engine as sync
 import updates
 import subprocess
@@ -218,7 +218,7 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
         raise SchedulePast("זמן זה כבר חלף, האם להוסיף בכל זאת?")
     if push not in (None,"down","up","move_down","move_up","place_down","place_up"):
         raise ValueError("כיוון הזזה לא תקין")
-    if push not in ("place_down","place_up"):
+    if push not in ("place_down","place_up") and layout is None:
         first_day=dt.date.fromordinal(max(dt.date.min.toordinal(),dt.date.fromisoformat(day).toordinal()-1)).isoformat()
         last_day=dt.date.fromordinal(min(dt.date.max.toordinal(),b//1440)).isoformat()
         nearby=c.execute("""SELECT planned,start_time,end_time FROM tasks
@@ -244,6 +244,8 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
         return {**slot_info(x,y),"id":str(r["id"])}
     overlap=[(x,y,r) for x,y,r in slots if x<b and y>a]
     if not overlap and push not in ("place_down","place_up"):
+        if layout is not None:
+            raise ValueError("תכנון היומן השתנה מאז התצוגה המקדימה. לחץ על שמירה כדי לבדוק את השעות מחדש.")
         return day,start,end
     duration=b-a
     def fits(x,y):
@@ -290,11 +292,18 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
                     for u,v,r in changes:
                         if r["planned"]!=day and all(r["id"]!=slots[j][2]["id"] for j in local):
                             outside[r["id"]]=r
+        direct={}
+        for direction,(x,y,changes) in choices.items():
+            direct[direction]={**slot_info(x,y),"shifted":len(changes),
+                               "changes":[change_info(u,v,r) for u,v,r in changes]}
+            for u,v,r in changes:
+                if all(r["id"]!=slots[j][2]["id"] for j in local):
+                    outside[r["id"]]=r
         def row(u,v,r):
             return {"id":str(r["id"]),"title":r["title"],**slot_info(u,v),"completed":bool(r["completed_at"])}
         return {"layout":fingerprint,"day":day,"rows":[row(u,v,r) for u,v,r in slots[first:last]],
                 "outside_rows":[row(*sync.diary_interval(r["planned"],r["start_time"],r["end_time"]),r) for r in sorted(outside.values(),key=lambda r:(r["planned"],r["start_time"]))],
-                "candidates":candidates}
+                "candidates":candidates,"direct":direct}
     def plan(direction):
         if direction in ("place_down","place_up"):
             return place(direction,first+position) if layout==fingerprint and type(position) is int else None
@@ -350,7 +359,7 @@ def schedule_times(c,cat,day,start,end,exclude=None,*,push=None,confirm_past=Non
             "שעות המשימה חופפות ואין מקום להזזה בכיוון זה. יש לשנות את השעות.",choices,placements)
     # Explicit push commands from compatible clients retain their meaning;
     # a move-only command never moves any existing appointment.
-    result=plan(push)
+    result=plan(push) if layout is None or layout==fingerprint else None
     if result is None:
         raise ScheduleConflict("השיבוץ אינו זמין עוד או שאין מקום להזזה בכיוון זה. יש לבחור מיקום אחר או לשנות את השעות.",choices,placement())
     x,y,changes=result

@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.3.0";
+const VERSION="6.3.1";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -432,81 +432,85 @@ function showEditorFeedback(e,p,target,a){
  box.append(el("span","editor-feedback-message",e.message));
  const retry=extra=>{clearEditorFeedback();action(a,{...p,...extra},target,"editor")};
  if(e.code==="schedule_past")box.append(btn("הוסף בכל זאת",()=>retry({confirm_past:true}),"small"));
- if(e.code==="schedule_conflict"){
-  box.classList.add("schedule-conflict-feedback");
-  const controls=el("div","schedule-options");
-  const labels={down:"דחוף משימות אחרות כלפי מטה",up:"דחוף משימות אחרות כלפי מעלה",move_down:"לשבץ משימה נוכחית כלפי מטה?",move_up:"לשבץ משימה נוכחית כלפי מעלה?"};
-  for(const direction of e.options||[])if(Object.hasOwn(labels,direction))
-   controls.append(btn(labels[direction],()=>retry({schedule_push:direction,schedule_position:null,schedule_layout:null}),"small"));
-  box.append(controls);
-  const placement=e.placement;
-  if(placement?.rows?.length){
-   const picker=el("section","schedule-picker");picker.hidden=true;
-   const dragButtons={};
-   const chooseDirection=direction=>{
-    editorPlacement=null;editorSave().disabled=true;
-    picker.replaceChildren();picker.hidden=false;
-    for(const [key,b] of Object.entries(dragButtons))b.setAttribute("aria-pressed",String(key===direction));
-    const options=new Map(placement.candidates[direction].map(x=>[x.position,x]));
-    const instruction=el("p","schedule-picker-instruction","בחר או גרור למקום שיבוץ. השעות המקוריות בירוק, והשעות המוצעות לאחר שינוי בכתום. רק שמירה תבצע את השיבוץ.");
-    const card=add(el("div","schedule-new-card"),el("span","", "↕ "+p.title),scheduleRange(p.start_time,p.end_time));
-    card.draggable=true;card.setAttribute("aria-label","גרירת המשימה החדשה");
-    const dragType="application/x-taskmanager-schedule";
-    let dragging=false;
-    card.ondragstart=ev=>{dragging=true;ev.dataTransfer.setData(dragType,direction);ev.dataTransfer.effectAllowed="move"};
-    card.ondragend=()=>{dragging=false;picker.querySelectorAll(".schedule-drop-active").forEach(x=>x.classList.remove("schedule-drop-active"))};
-    const list=el("div","schedule-picker-list"),slotButtons=[],previewRows=new Map();
-    const summary=el("p","schedule-preview-summary","טרם נבחר מיקום לשיבוץ.");
-    const select=pos=>{
-     const option=options.get(pos);if(!option)return;
-     editorPlacement={action:a,p:{...p,schedule_push:direction,schedule_position:pos,schedule_layout:placement.layout},target};
-     editorSave().disabled=false;
-     const changes=new Map(option.changes.map(x=>[x.id,x]));
-     for(const [id,preview] of previewRows){
-      const change=changes.get(id);preview.replaceChildren();preview.hidden=!change;
-      if(change)add(preview,el("span","","חדש: "),scheduleRange(change.start,change.end,change.day,change.end_day,placement.day));
-     }
-     for(const [i,slot] of slotButtons)slot.setAttribute("aria-pressed",String(i===pos));
-     summary.replaceChildren(el("span","","מיקום נבחר: "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day),el("span",""," · "+option.shifted+" משימות יוזזו. לחץ על שמירה לביצוע."));
-    };
-    for(let i=0;i<=placement.rows.length;i++){
-     const option=options.get(i);
-     const slot=btn("",()=>select(i),"schedule-drop-slot");
-     slot.disabled=!option;slot.setAttribute("aria-pressed","false");slotButtons.push([i,slot]);
-     if(option){
-      add(slot,el("span","","שבץ כאן · "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day));
-      slot.ondragover=ev=>{if(!dragging)return;ev.preventDefault();ev.dataTransfer.dropEffect="move";slot.classList.add("schedule-drop-active")};
-      slot.ondragleave=()=>slot.classList.remove("schedule-drop-active");
-      slot.ondrop=ev=>{if(!dragging||ev.dataTransfer.getData(dragType)!==direction)return;ev.preventDefault();dragging=false;slot.classList.remove("schedule-drop-active");select(i)};
-     }else slot.textContent="אין אפשרות לשבץ כאן בכיוון זה (משימה שהושלמה או תאריך מחוץ לטווח)";
-     list.append(slot);
-     if(i<placement.rows.length){
-      const row=placement.rows[i],line=el("div","schedule-picker-row");
-      const preview=el("span","schedule-preview-time");preview.hidden=true;previewRows.set(row.id,preview);
-      const times=add(el("div","schedule-picker-times"),scheduleRange(row.start,row.end,row.day,row.end_day,placement.day),preview);
-      add(line,el("span","schedule-picker-name",row.title+(row.completed?" · הושלמה":"")),times);
-      list.append(line);
-     }
-    }
-    if(placement.outside_rows?.length){
-     list.append(el("p","schedule-picker-instruction","משימות בתאריכים נוספים שעשויות לזוז בעקבות השיבוץ:"));
-     for(const row of placement.outside_rows){
-      const preview=el("span","schedule-preview-time");preview.hidden=true;previewRows.set(row.id,preview);
-      const times=add(el("div","schedule-picker-times"),scheduleRange(row.start,row.end,row.day,row.end_day,placement.day),preview);
-      list.append(add(el("div","schedule-picker-row"),el("span","schedule-picker-name",row.title),times));
-     }
-    }
-    add(picker,instruction,card,list,summary);
-   };
-   for(const [direction,label] of [["place_down","גרור לשיבוץ והזז השאר למטה"],["place_up","גרור לשיבוץ והזז השאר למעלה"]]){
-    if(!placement.candidates[direction]?.length)continue;
-    const button=btn(label,()=>chooseDirection(direction),"small schedule-placement-toggle");
-    button.setAttribute("aria-pressed","false");dragButtons[direction]=button;controls.append(button);
+ if(e.code!=="schedule_conflict")return;
+ box.classList.add("schedule-conflict-feedback");
+ const controls=el("div","schedule-options"),placement=e.placement;
+ const labels={down:"דחוף משימות אחרות כלפי מטה",up:"דחוף משימות אחרות כלפי מעלה",move_down:"לשבץ משימה נוכחית כלפי מטה?",move_up:"לשבץ משימה נוכחית כלפי מעלה?"};
+ box.append(controls);editorSave().disabled=true;
+ if(!placement?.rows?.length)return;
+ const picker=el("section","schedule-picker");picker.hidden=true;
+ const buttons={};
+ const chooseDirection=direction=>{
+  editorPlacement=null;editorSave().disabled=true;
+  picker.replaceChildren();picker.hidden=false;
+  for(const [key,b] of Object.entries(buttons))b.setAttribute("aria-pressed",String(key===direction));
+  const direct=placement.direct?.[direction];
+  const options=new Map((placement.candidates[direction]||[]).map(x=>[x.position,x]));
+  const instruction=el("p","schedule-picker-instruction",(direct?"ניתן לבחור אפשרות אחרת. ":"בחר או גרור למקום שיבוץ. ")+"השעות המקוריות בירוק, והשעות המוצעות לאחר שינוי בכתום. רק שמירה תבצע את השיבוץ.");
+  const newPreview=el("span","schedule-preview-time");newPreview.hidden=true;
+  const newTimes=add(el("div","schedule-picker-times"),scheduleRange(p.start_time,p.end_time,placement.day,null,placement.day),newPreview);
+  const card=add(el("div","schedule-new-card"),el("span","",(direct?"":"↕ ")+p.title),newTimes);
+  card.draggable=!direct;card.style.cursor=direct?"default":"grab";
+  if(!direct)card.setAttribute("aria-label","גרירת המשימה החדשה");
+  const dragType="application/x-taskmanager-schedule";
+  let dragging=false;
+  card.ondragstart=ev=>{if(direct)return;dragging=true;ev.dataTransfer.setData(dragType,direction);ev.dataTransfer.effectAllowed="move"};
+  card.ondragend=()=>{dragging=false;picker.querySelectorAll(".schedule-drop-active").forEach(x=>x.classList.remove("schedule-drop-active"))};
+  const list=el("div","schedule-picker-list"),slotButtons=[],previewRows=new Map();
+  const summary=el("p","schedule-preview-summary","טרם נבחר מיקום לשיבוץ.");
+  const select=pos=>{
+   const option=direct||options.get(pos);if(!option)return;
+   editorPlacement={action:a,p:{...p,schedule_push:direction,schedule_position:direct?null:pos,schedule_layout:placement.layout},target};
+   editorSave().disabled=false;
+   newPreview.replaceChildren();
+   newPreview.hidden=option.day===placement.day&&option.start===p.start_time&&option.end===p.end_time;
+   if(!newPreview.hidden)add(newPreview,el("span","","חדש: "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day));
+   const changes=new Map(option.changes.map(x=>[x.id,x]));
+   for(const [id,preview] of previewRows){
+    const change=changes.get(id);preview.replaceChildren();preview.hidden=!change;
+    if(change)add(preview,el("span","","חדש: "),scheduleRange(change.start,change.end,change.day,change.end_day,placement.day));
    }
-   controls.dataset.count=String(controls.children.length);
-   box.append(picker);
+   for(const [i,slot] of slotButtons)slot.setAttribute("aria-pressed",String(i===pos));
+   summary.replaceChildren(el("span","","מיקום נבחר: "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day),el("span",""," · "+option.shifted+" משימות יוזזו. לחץ על שמירה לביצוע."));
+  };
+  const appendRow=row=>{
+   const preview=el("span","schedule-preview-time");preview.hidden=true;previewRows.set(row.id,preview);
+   const times=add(el("div","schedule-picker-times"),scheduleRange(row.start,row.end,row.day,row.end_day,placement.day),preview);
+   list.append(add(el("div","schedule-picker-row"),el("span","schedule-picker-name",row.title+(row.completed?" · הושלמה":"")),times));
+  };
+  for(let i=0;i<=placement.rows.length;i++){
+   if(!direct){
+    const option=options.get(i);
+    const slot=btn("",()=>select(i),"schedule-drop-slot");
+    slot.disabled=!option;slot.setAttribute("aria-pressed","false");slotButtons.push([i,slot]);
+    if(option){
+     add(slot,el("span","","שבץ כאן · "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day));
+     slot.ondragover=ev=>{if(!dragging)return;ev.preventDefault();ev.dataTransfer.dropEffect="move";slot.classList.add("schedule-drop-active")};
+     slot.ondragleave=()=>slot.classList.remove("schedule-drop-active");
+     slot.ondrop=ev=>{if(!dragging||ev.dataTransfer.getData(dragType)!==direction)return;ev.preventDefault();dragging=false;slot.classList.remove("schedule-drop-active");select(i)};
+    }else slot.textContent="אין אפשרות לשבץ כאן בכיוון זה (משימה שהושלמה או תאריך מחוץ לטווח)";
+    list.append(slot);
+   }
+   if(i<placement.rows.length)appendRow(placement.rows[i]);
   }
+  const outside=(placement.outside_rows||[]).filter(row=>!direct||direct.changes.some(change=>change.id===row.id));
+  if(outside.length){
+   list.append(el("p","schedule-picker-instruction","משימות בתאריכים נוספים שעשויות לזוז בעקבות השיבוץ:"));
+   for(const row of outside)appendRow(row);
+  }
+  add(picker,instruction,card,list,summary);
+  if(direct)select(null);
+ };
+ const addChoice=(direction,label)=>{
+  const button=btn(label,()=>chooseDirection(direction),"small schedule-placement-toggle");
+  button.setAttribute("aria-pressed","false");buttons[direction]=button;controls.append(button);
+ };
+ for(const direction of e.options||[])if(Object.hasOwn(labels,direction)&&placement.direct?.[direction])addChoice(direction,labels[direction]);
+ for(const [direction,label] of [["place_down","גרור לשיבוץ והזז השאר למטה"],["place_up","גרור לשיבוץ והזז השאר למעלה"]]){
+  if(placement.candidates[direction]?.length)addChoice(direction,label);
  }
+ controls.dataset.count=String(controls.children.length);
+ box.append(picker);
 }
 function nextReminderHour(base){
  const h=Number(base.slice(11,13))+1;
