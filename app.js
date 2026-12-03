@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.3.1";
+const VERSION="6.3.2";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -456,7 +456,7 @@ function showEditorFeedback(e,p,target,a){
   let dragging=false;
   card.ondragstart=ev=>{if(direct)return;dragging=true;ev.dataTransfer.setData(dragType,direction);ev.dataTransfer.effectAllowed="move"};
   card.ondragend=()=>{dragging=false;picker.querySelectorAll(".schedule-drop-active").forEach(x=>x.classList.remove("schedule-drop-active"))};
-  const list=el("div","schedule-picker-list"),slotButtons=[],previewRows=new Map();
+  const list=el("div","schedule-picker-list"),slotButtons=[],previewRows=new Map(),rowNodes=new Map();
   const summary=el("p","schedule-preview-summary","טרם נבחר מיקום לשיבוץ.");
   const select=pos=>{
    const option=direct||options.get(pos);if(!option)return;
@@ -471,12 +471,26 @@ function showEditorFeedback(e,p,target,a){
     if(change)add(preview,el("span","","חדש: "),scheduleRange(change.start,change.end,change.day,change.end_day,placement.day));
    }
    for(const [i,slot] of slotButtons)slot.setAttribute("aria-pressed",String(i===pos));
+   if(direct){
+    // Order the preview by the proposed start, not the original schedule.
+    const ordered=Array.from(rowNodes.values(),({row,node})=>{
+     const effective=changes.get(row.id)||row;
+     return {node,key:effective.day+"T"+effective.start};
+    });
+    ordered.push({node:card,key:option.day+"T"+option.start});
+    ordered.sort((x,y)=>x.key<y.key?-1:x.key>y.key?1:0);
+    list.replaceChildren(...ordered.map(x=>x.node));
+   }else{
+    const selected=slotButtons.find(([i])=>i===pos)?.[1];
+    if(selected)selected.insertAdjacentElement(direction==="place_up"?"beforebegin":"afterend",card);
+   }
    summary.replaceChildren(el("span","","מיקום נבחר: "),scheduleRange(option.start,option.end,option.day,option.end_day,placement.day),el("span",""," · "+option.shifted+" משימות יוזזו. לחץ על שמירה לביצוע."));
   };
   const appendRow=row=>{
    const preview=el("span","schedule-preview-time");preview.hidden=true;previewRows.set(row.id,preview);
    const times=add(el("div","schedule-picker-times"),scheduleRange(row.start,row.end,row.day,row.end_day,placement.day),preview);
-   list.append(add(el("div","schedule-picker-row"),el("span","schedule-picker-name",row.title+(row.completed?" · הושלמה":"")),times));
+   const node=add(el("div","schedule-picker-row"),el("span","schedule-picker-name",row.title+(row.completed?" · הושלמה":"")),times);
+   rowNodes.set(row.id,{row,node});list.append(node);
   };
   for(let i=0;i<=placement.rows.length;i++){
    if(!direct){
@@ -495,7 +509,7 @@ function showEditorFeedback(e,p,target,a){
   }
   const outside=(placement.outside_rows||[]).filter(row=>!direct||direct.changes.some(change=>change.id===row.id));
   if(outside.length){
-   list.append(el("p","schedule-picker-instruction","משימות בתאריכים נוספים שעשויות לזוז בעקבות השיבוץ:"));
+   if(!direct)list.append(el("p","schedule-picker-instruction","משימות בתאריכים נוספים שעשויות לזוז בעקבות השיבוץ:"));
    for(const row of outside)appendRow(row);
   }
   add(picker,instruction,card,list,summary);
