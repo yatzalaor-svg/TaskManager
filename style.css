@@ -339,3 +339,13 @@ main{max-width:1440px;padding:12px 14px}
 #editorFeedback .schedule-drop-slot[aria-pressed="true"]{background:#d6ebe4;border:2px solid #24665b;font-weight:600}
 #editorFeedback .schedule-drop-slot .schedule-time{display:inline-block}
 @container (max-width: 400px){.schedule-options button{font-size:12px;padding:4px}}
+
+/* 6.3.3: four compact filters in the existing toolbar height; flat task views. */
+.work-visibility{display:grid;grid-template-columns:max-content max-content;grid-auto-rows:16px;column-gap:9px;row-gap:0;align-content:center}
+.work-visibility label{font-size:12px;line-height:16px;white-space:nowrap;gap:4px}
+.toolbar .work-visibility input{width:13px;height:13px;min-width:13px;flex:none;padding:0;margin:0}
+.priority-task-list{padding:0 9px}
+.work-completed{margin-top:9px}
+.work-completed .journal-main{gap:6px}
+.work-completed-dot{flex:none;color:var(--muted);font-size:12px}
+.work-completed .work-completed-category{overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
