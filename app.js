@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.4.0";
+const VERSION="6.4.1";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -170,11 +170,15 @@ function renderWork(c){
  }else renderCategorizedWork(c);
  if($("showCompleted").checked){
   const journal=viewDay===S.today&&S.extended_day?S.action_daily:S.daily;
-  const completed=filtered(journal).filter(t=>t.status==="completed"&&(!$("hideWaiting").checked||t.priority!=="waiting"));
-  if(completed.length){
+  // A treated task may still be active (Shift + click); do not show it twice.
+  const hideWaiting=$("hideWaiting").checked;
+  const visibleActive=new Set(filtered(S.tasks).filter(t=>!hideWaiting||t.priority!=="waiting").map(t=>t.id));
+  const finished=filtered(journal).filter(t=>(t.status==="completed"||
+   (t.status==="treated"&&!visibleActive.has(t.task_id)))&&(!hideWaiting||t.priority!=="waiting"));
+  if(finished.length){
    const box=el("section","work-completed");
-   box.setAttribute("aria-label","משימות שהושלמו בתאריך המוצג");
-   for(const t of completed)box.append(historyRow(t,true));
+   box.setAttribute("aria-label","משימות שהושלמו או שטופלו ונדרש המשך בתאריך המוצג");
+   for(const t of finished)box.append(historyRow(t,true));
    c.append(box);
   }
  }

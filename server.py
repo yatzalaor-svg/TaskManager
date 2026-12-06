@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.0"
+VERSION = "6.4.1"
 import sync_engine as sync
 import updates
 import subprocess
