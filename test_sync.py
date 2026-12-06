@@ -792,7 +792,10 @@ def test_diary_categories():
             assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(early,d0))==[{"status":"partial"}]
             assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(next_one,d0))==[{"status":"completed"}]
             assert not q("SELECT 1 FROM daily WHERE day=? AND category_id=?",(api.today(),cat))
-            act("extended_day",day=d0);assert {r["id"] for r in state()["tasks"] if r["category_id"]==cat}=={early,late}
+            act("extended_day",day=d0)
+            with contextlib.closing(api.connect()) as c:
+                extended=api.read_state(c,api.operating_day(c))
+            assert extended["today"]==d0 and {r["id"] for r in extended["tasks"] if r["category_id"]==cat}=={early,late}
             act("treated",id=late);act("extended_day",day=None)
             sync_now();use("a");sync_now()
             assert q("SELECT status FROM daily WHERE task_id=? AND day=?",(late,d0))==[{"status":"treated"}]
@@ -1518,6 +1521,106 @@ def test_workday_rollover():
         finally:api.DATA,api.DB,api.today,api.now=original
     print("PASS: four workday combinations, explicit weekend plans, no retroactive change, settings undo, independent sync and weekend rollover.")
 
+
+def test_journal_hide_extended_recovery():
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    with tempfile.TemporaryDirectory() as tmp:
+        base=Path(tmp); share=base/"shared";share.mkdir()
+        clock=[dt.date(2030,1,7)]
+        api.today=lambda:clock[0].isoformat()
+        api.now=lambda:dt.datetime.combine(clock[0],dt.time(13,0))
+        def use(n):
+            api.DATA=base/n;api.DB=api.DATA/"tasks.sqlite3";init_all_days()
+        def act(a,**kw):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c)
+                api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+        def state(day=None):
+            with contextlib.closing(api.connect()) as c,c:
+                api.rollover(c);api.sync_capture(c)
+                return api.read_state(c,day or api.operating_day(c))
+        def q(sql,args=()):
+            with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+        def add(name,day=None,cat=1,**kw):
+            act("task_add",title=name,category_id=cat,planned=day or state()["today"],priority="normal",notes="",**kw)
+            return q("SELECT id FROM tasks WHERE title=?",(name,))[0]["id"]
+        def configure(create):
+            x=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=5,startup=True,mode="auto",allow_create=create))
+            assert not x["error"],x
+        def sync_now():
+            x=api.sync_request({"op":"now"});assert not x["error"],x
+        def visible(i,day):
+            return any(r["task_id"]==i for r in state(day)["daily"])
+        def recover(i):
+            with contextlib.closing(api.connect()) as c:
+                item=next(x for x in api.recovery_list(c) if x["id"]==str(i))
+            act("recover_task",id=item["id"],token=item["token"])
+        try:
+            use("a"); d0=api.today(); i=add("one"); k=add("two")
+            act("treated_partial",id=i)
+            configure(True);use("b");configure(False);use("a")
+            clock[0]+=dt.timedelta(days=1);d1=api.today()
+            assert visible(i,d0) and visible(i,d1)
+            act("journal_hide",id=i,day=d0)
+            assert not visible(i,d0) and visible(i,d1)
+            assert any(x["id"]==i for x in state()["tasks"])
+            act("undo");assert visible(i,d0)
+            act("journal_hide",id=i,day=d1);assert not visible(i,d1)
+            sync_now();use("b");sync_now()
+            assert visible(i,d0) and not visible(i,d1)
+            assert any(x["id"]==i for x in state()["tasks"])
+            use("a");sync_now();assert not visible(i,d1)
+            # Hide completion in journal without deleting archive or prior history.
+            act("complete",id=k)
+            act("journal_hide",id=k,day=d1)
+            assert visible(k,d0) and not visible(k,d1)
+            assert any(x["id"]==k for x in state()["archive"])
+            sync_now();use("b");sync_now()
+            assert visible(k,d0) and not visible(k,d1)
+            assert any(x["id"]==k for x in state()["archive"])
+            use("a")
+            # Explicit hard delete requires confirmation and cannot be undone.
+            try: act("purge_task",id=i,from_journal=True)
+            except ValueError: pass
+            else: raise AssertionError("Unconfirmed purge accepted")
+            act("purge_task",id=i,from_journal=True,confirmed=True)
+            act("purge_task",id=k,from_journal=True,confirmed=True)
+            sync_now();use("b");sync_now();assert not q("SELECT * FROM tasks WHERE id IN (?,?)",(i,k))
+            use("a");recover(i);recover(k)
+            assert visible(i,d0) and not visible(i,d1)
+            assert any(x["id"]==i for x in state()["tasks"])
+            assert any(x["id"]==k for x in state()["archive"]) and visible(k,d0) and not visible(k,d1)
+            sync_now();use("b");sync_now()
+            assert any(x["id"]==i for x in state()["tasks"])
+            assert visible(k,d0) and not visible(k,d1)
+            # Extend prior date, add normal and diary items, complete one,
+            # reopen mode after multiple state requests, then roll forward.
+            use("a");act("extended_day",day=d0)
+            assert state()["day"]==state()["today"]==d0
+            j=add("past new")
+            z=add("past completed")
+            act("category_add",name="schedule",diary=True)
+            cat=q("SELECT id FROM categories WHERE diary=1")[0]["id"]
+            diary=add("past diary",cat=cat,start_time="08:00",end_time="09:00",confirm_past=True)
+            assert all(x["planned"]==d0 for x in state()["tasks"] if x["id"] in (j,z,diary))
+            assert visible(j,d0) and visible(diary,d0)
+            act("complete",id=z);assert next(x for x in state()["archive"] if x["id"]==z)["completed_at"]==d0+"T23:59:59"
+            act("extended_day",day=None)
+            assert next(x for x in state()["tasks"] if x["id"]==j)["planned"]==d1
+            assert not any(x["id"]==diary for x in state()["tasks"]) and visible(diary,d0)
+            # Non-synced recovery from a local backup.
+            use("offline")
+            x=add("backup-only")
+            api.backup(api.DATA/"backups"/"recovery-test.sqlite3")
+            act("purge_task",id=x)
+            other=add("untouched")
+            recover(x)
+            assert {r["id"] for r in state()["tasks"]}=={x,other}
+            assert not q("PRAGMA foreign_key_check")
+        finally: api.DATA,api.DB,api.today,api.now=original
+    print("PASS: day-only hide, undo, two-device sync, archive integrity, confirmed purge, selective recovery from sync and backup, extended-day new tasks and rollover.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -1545,3 +1648,5 @@ if __name__=="__main__":
     test_overnight_diary()
 
     test_workday_rollover()
+
+    test_journal_hide_extended_recovery()

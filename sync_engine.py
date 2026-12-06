@@ -10,7 +10,7 @@ import uuid
 import secrets
 
 FORMAT = 1  # existing workspace manifest
-EVENT_FORMAT = 6  # shared carryover settings; old clients fail closed
+EVENT_FORMAT = 7  # hidden journal entries; old clients fail closed
 DEFAULT_CATEGORIES = ["פרויקטים פתוחים","משימות לביצוע","טלפונים לביצוע"]
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_config(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -45,7 +45,10 @@ def records(c):
     for bundle in tasks.values():
         for field in ("start_time","end_time","future_state","continuation_of"):
             if bundle["task"].get(field) is None: bundle["task"].pop(field,None)
-    for r in c.execute("SELECT * FROM daily ORDER BY day,task_id"): tasks[r["task_id"]]["daily"].append(dict(r))
+    for r in c.execute("SELECT * FROM daily ORDER BY day,task_id"):
+        row=dict(r)
+        if not row.get("hidden"): row.pop("hidden",None)
+        tasks[r["task_id"]]["daily"].append(row)
     for table,key in [("completion_meta","meta"),("completion_future","future")]:
         for r in c.execute("SELECT * FROM "+table): tasks[r["task_id"]][key]=dict(r)
     out.update({"task:"+str(i):v for i,v in tasks.items()})
@@ -80,7 +83,7 @@ def automatic_change(before, after):
             return False
     for day,r in new.items():
         if day in old:
-            if (r["status"],r["event_at"])!=(old[day]["status"],old[day]["event_at"]): return False
+            if (r["status"],r["event_at"],r.get("hidden",0))!=(old[day]["status"],old[day]["event_at"],old[day].get("hidden",0)): return False
         elif r["status"]!="pending" or r["event_at"] is not None: return False
     return True
 
@@ -110,8 +113,9 @@ def _flatten(entity, body):
         for r in body["daily"]:
             day=r["day"]
             fields[("day",day)]=[r["status"],r["event_at"]]
+            fields[("journal",day,"hidden")]=r.get("hidden",0)
             for k,v in r.items():
-                if k not in ("day","task_id","status","event_at"): fields[("journal",day,k)]=v
+                if k not in ("day","task_id","status","event_at","hidden"): fields[("journal",day,k)]=v
         return fields
     if entity.startswith("category:"): return {("field",k):v for k,v in body.items()}
     return {("value",):body}
@@ -137,6 +141,7 @@ def _inflate(entity, fields):
         if key[0]!="day": continue
         day=key[1]
         r={k[2]:v for k,v in fields.items() if k[0]=="journal" and k[1]==day}
+        if not r.get("hidden"): r.pop("hidden",None)
         r.update(day=day,task_id=t["id"],status=value[0],event_at=value[1])
         daily.append(r)
     # Discard only unattended waiting snapshots before the new planned date.
@@ -733,7 +738,7 @@ def read_packets(p,marker,known):
         i=f.stem.removeprefix("tm-event-")
         if i in known: continue
         raw=f.read_bytes(); packet=json.loads(raw)
-        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,3,4,5,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
+        if packet["workspace"]!=marker["workspace"] or packet["format"] not in (FORMAT,2,3,4,5,6,EVENT_FORMAT) or packet["id"]!=i: raise ValueError("קובץ סנכרון אינו שייך לסביבה")
         packets.append((i,hashlib.sha256(raw).hexdigest(),packet["versions"]))
     if marker["seed"] not in known and not any(i==marker["seed"] for i,_,_ in packets):
         raise ValueError("נתוני הפתיחה טרם הגיעו לתיקייה; יש להמתין לסנכרון הקבצים")
