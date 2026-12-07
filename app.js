@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.4.3";
+const VERSION="6.4.4";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -12,7 +12,7 @@ try{
 const authHeaders=()=>({"X-TaskManager-Token":accessToken});
 const $=id=>document.getElementById(id);
 const el=(tag,cls,text)=>{const x=document.createElement(tag);if(cls)x.className=cls;if(text!==undefined)x.textContent=text;return x};
-const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){if(/(?:Ctrl|Alt|Shift)\s*\+/.test(title))b.dataset.hint=title;else b.title=title;b.setAttribute("aria-label",title)}return b};
+const btn=(text,fn,cls="",title="")=>{const b=el("button",cls,text);b.type="button";b.onclick=fn;if(title){b.setAttribute("data-hint",title);b.setAttribute("aria-label",title)}return b};
 const add=(parent,...children)=>{for(const child of children)if(child)parent.append(child);return parent};
 let stopped=false, undoQueued=false;
 let S=null, viewDay=null, tab="work", busy=false, editTask=null, catId=null, planned="", deadline="", dateCallback=null, drag=null, toastTimer;
@@ -43,7 +43,7 @@ async function request(url,body){
  return j
 }
 async function load(day=viewDay,quiet=false){if(busy||stopped||drag)return;busy=true;try{let result=await request("/api/state"+(day?"?day="+encodeURIComponent(day):""));if(quiet&&S&&viewDay===S.today&&result.today!==S.today)result=await request("/api/state");S=result;viewDay=S.day;error("");render()}catch(e){error("לא ניתן לטעון את הנתונים: "+e.message)}finally{busy=false;flushUndo()}}
-async function action(a,p={},target=viewDay,closeId=null){if(busy||stopped)return false;busy=true;try{const payload={...p,action:a,view_day:target,sync_revision:S?.sync?.revision??0};try{S=await request("/api/action",payload)}catch(e){if(a!=="task_edit"||e.code!=="history_reset_required")throw e;if(!confirm(e.message))return false;S=await request("/api/action",{...payload,confirm_history_reset:true})}viewDay=S.day;error("");if(closeId)$(closeId).close();render();if(S.backup_warning)error(S.backup_warning);else toast("נשמר");return true}catch(e){if(e.code==="category_in_use"){showCategoryDates(e.dates,p.id);return false}error(e.message);if(closeId==="completionDialog")$("completionError").textContent=e.message;else if(closeId==="editor"){error("");showEditorFeedback(e,p,target,a)}else if(closeId||e.message.startsWith("משימה זו לא רשומה ביום זה"))alert(e.message);return false}finally{busy=false;flushUndo()}}
+async function action(a,p={},target=viewDay,closeId=null){if(busy||stopped)return false;busy=true;try{const payload={...p,action:a,view_day:target,sync_revision:S?.sync?.revision??0};try{S=await request("/api/action",payload)}catch(e){if(a!=="task_edit"||e.code!=="history_reset_required")throw e;if(!confirm(e.message))return false;S=await request("/api/action",{...payload,confirm_history_reset:true})}viewDay=S.day;error("");if(closeId)$(closeId).close();render();if(S.backup_warning)error(S.backup_warning);else toast("נשמר");return true}catch(e){if(e.code==="category_in_use"){showCategoryDates(e.dates,p.id);return false}error(e.message);if(closeId==="completionDialog")$("completionError").textContent=e.message;else if(closeId==="editor"){error("");showEditorFeedback(e,p,target,a)}else if(closeId!=="taskHistoryDialog"&&(closeId||e.message.startsWith("משימה זו לא רשומה ביום זה")))alert(e.message);return false}finally{busy=false;flushUndo()}}
 function setTab(t){tab=t;render()}
 function filtered(items){const q=$("search").value.trim().toLocaleLowerCase("he");const f=$("filter").value;return items.filter(t=>(!q||(t.title+" "+(t.notes||"")).toLocaleLowerCase("he").includes(q))&&(!f||t.priority===f))}
 function journalStatusMatches(t,selected){
@@ -158,7 +158,7 @@ if(priorityView()){
 function markDrop(node,y){clearMarks();const hit=findDrop(node,y);if(hit)hit.x.classList.add(drag.kind==="task"&&!hit.task?"drop-zone":hit.after?"drop-after":"drop-before");return hit}
 function performDrop(hit){const d=drag;clearDrag();if(!d||!hit)return;if(d.kind==="category"){if(d.id===hit.cat)return;const ids=S.categories.map(c=>c.id).filter(id=>id!==d.id),i=ids.indexOf(hit.cat);ids.splice(i+(hit.after?1:0),0,d.id);action("category_order",{ids});return}
 if(d.id===hit.task)return;if(hit.priority){dropPriorityTask(d.id,hit.task,hit.after);return}const ids=S.tasks.filter(t=>t.category_id===hit.cat&&t.id!==d.id).map(t=>t.id);const i=hit.task?ids.indexOf(hit.task)+(hit.after?1:0):ids.length;ids.splice(i,0,d.id);action("task_order",{id:d.id,category_id:hit.cat,day:viewDay,ids})}
-function handle(kind,id,priority="",disabled=false){const x=el("span","drag "+(priority?"grip-"+priority:""));const dots=el("span","grip-dots");for(let i=0;i<(kind==="category"?4:6);i++)dots.append(el("i"));x.append(dots);x.setAttribute("aria-label","גרירה לשינוי סדר");x.title="גרירה לשינוי סדר";if(disabled){x.classList.add("fixed-grip");x.title="סדר אוטומטי לפי השעות";x.setAttribute("aria-label",x.title)}else attachDrag(x,kind,id);return x}
+function handle(kind,id,priority="",disabled=false){const x=el("span","drag "+(priority?"grip-"+priority:""));const dots=el("span","grip-dots");for(let i=0;i<(kind==="category"?4:6);i++)dots.append(el("i"));x.append(dots);x.setAttribute("aria-label","גרירה לשינוי סדר");x.dataset.hint="גרירה לשינוי סדר";if(disabled){x.classList.add("fixed-grip");x.dataset.hint="סדר אוטומטי לפי השעות";x.setAttribute("aria-label",x.dataset.hint)}else attachDrag(x,kind,id);return x}
 let activeJournalById=new Map();
 function renderWork(c){
  activeJournalById=new Map((viewDay===S.today?(S.extended_day?S.action_daily:S.daily):[]).map(t=>[t.task_id,t]));
@@ -338,16 +338,32 @@ function historyRow(t,fromWork=false){
  if(status!==node)status.append(...node.childNodes);
  const side=add(el("div","journal-status"),status,t.event_at?el("span","muted","שעה: "+t.event_at.slice(11,16)):null);
  const remove=btn("×",e=>{
-   if(e.ctrlKey){if(confirm("למחוק את המשימה לצמיתות מכל הימים, מהארכיון ומרשימת המשימות? לא ניתן לבטל באמצעות Ctrl+Z."))action("purge_task",{id:t.task_id,from_journal:true,confirmed:true});}
+   if(e.ctrlKey)openTaskHistory(t,true);
    else action("journal_hide",{id:t.task_id,day:t.day});
   },"journal-delete","לחיצה רגילה: הסרת הרישום מתאריך זה בלבד. Ctrl + לחיצה: מחיקה לצמיתות מכל ההיסטוריה לאחר אישור.");
  return add(r,m,side,btn("↺",()=>openTaskHistory(t),"journal-history","היסטוריית טיפול במשימה"),remove)
 }
 let historyRequest=0;
-async function openTaskHistory(t){
+async function openTaskHistory(t,confirmPurge=false){
  const dlg=$("taskHistoryDialog"),token=++historyRequest,body=$("taskHistoryRows");
+ const panel=$("taskHistoryPurge"),approve=$("taskHistoryPurgeConfirm"),feedback=$("taskHistoryPurgeError");
+ const close=dlg.querySelector("[data-close]");
+ panel.hidden=!confirmPurge;approve.disabled=true;approve.onclick=null;
+ feedback.hidden=true;feedback.textContent="";
+ if(confirmPurge){
+  const target=viewDay;
+  approve.onclick=async()=>{
+   if(approve.disabled||busy||stopped||token!==historyRequest||!dlg.open)return;
+   approve.disabled=true;close.disabled=true;feedback.hidden=true;
+   try{
+    if(await action("purge_task",{id:t.task_id,from_journal:true,confirmed:true},target,"taskHistoryDialog"))return;
+    feedback.textContent=$("error").textContent||"המחיקה לא אושרה. יש לנסות שוב.";
+    feedback.hidden=false;
+   }finally{close.disabled=false;if(dlg.open&&token===historyRequest)approve.disabled=false}
+  };
+ }
  $("taskHistoryName").textContent=t.title;body.replaceChildren(el("p","muted","טוען היסטוריה…"));
- dlg.showModal();
+ dlg.showModal();if(confirmPurge)close.focus();
  try{
   const result=await request("/api/task-history?id="+encodeURIComponent(t.task_id));
   if(token!==historyRequest||!dlg.open)return;
@@ -359,8 +375,12 @@ async function openTaskHistory(t){
    body.append(line);
   }
   if(!result.history.length)body.append(el("p","empty","אין רישומי טיפול למשימה."));
+  if(confirmPurge)approve.disabled=false;
  }catch(e){if(token===historyRequest&&dlg.open)body.replaceChildren(el("p","error-text",e.message))}
 }
+$("taskHistoryDialog").addEventListener("cancel",e=>{
+ if($("taskHistoryDialog").querySelector("[data-close]").disabled)e.preventDefault();
+});
 function renderHistory(c){if(tab==="history"){const nav=el("div","history-dates");S.days.slice(0,14).forEach(d=>{const b=btn(fmt(d.day),()=>load(d.day),d.day===viewDay?"small active":"small");nav.append(b)});if(nav.children.length)c.append(nav)}if(viewDay>S.today){c.append(el("div","empty","טרם נוצר יומן טיפול לתאריך עתידי."));return}const list=filtered(S.daily).filter(t=>tab!=="history"||journalStatusMatches(t,$("journalStatusFilter").value)),groups=new Map();for(const t of list){const key=t.category_id;if(!groups.has(key))groups.set(key,{name:t.category_name,items:[]});groups.get(key).items.push(t)}for(const g of groups.values()){const box=add(el("section","history-group"),el("h2","",g.name));g.items.forEach(t=>box.append(historyRow(t)));c.append(box)}if(!list.length)c.append(el("div","empty",tab==="history"&&$("journalStatusFilter").value?"אין משימות התואמות את מצב הטיפול שנבחר.":"אין רישומי טיפול לתאריך זה."))}
 function archiveGroupInfo(day,mode){
  if(mode==="day")return {key:day,label:fmt(day,true)};
@@ -722,7 +742,7 @@ function syncMessage(s){
 function renderSyncBadge(s){
  const b=$("syncBadge");b.hidden=!s?.workspace;
  b.textContent=s?.joining?"ממתין לסנכרון":!s?.enabled?"סנכרון כבוי":s.error?"⚠ סנכרון":s.pending?"↻ ממתין":"↻ סנכרון";
- b.classList.toggle("sync-warning",!!s?.error);b.title=syncMessage(s);
+ b.classList.toggle("sync-warning",!!s?.error);b.dataset.hint=syncMessage(s);b.setAttribute("aria-label",b.dataset.hint);
 }
 function syncView(s,fill=false){
  if(fill){
@@ -844,7 +864,10 @@ $("updateReload").onclick=()=>{
 load();
 try{const msg=sessionStorage.getItem("tm-update-result");if(msg){sessionStorage.removeItem("tm-update-result");toast(msg)}}catch{}
 
-/* Modifier hints: native tooltips can overlap the hand cursor. */
+/* Interactive hints use the existing offset tooltip, not native title popups. */
+document.querySelectorAll("button[title]").forEach(b=>{
+ b.dataset.hint=b.title;if(!b.hasAttribute("aria-label"))b.setAttribute("aria-label",b.title);b.removeAttribute("title");
+});
 let hintTarget=null,hintTimer=null,hintX=0,hintY=0;
 function hideModifierHint(){
  clearTimeout(hintTimer);hintTarget=null;$("modifierHint").hidden=true;
@@ -853,7 +876,11 @@ function positionModifierHint(){
  const hint=$("modifierHint"),r=hintTarget.getBoundingClientRect(),gap=28;
  const x=Math.max(8,Math.min(hintX-hint.offsetWidth/2,innerWidth-hint.offsetWidth-8));
  let y=Math.max(r.bottom+10,hintY+gap);
- if(y+hint.offsetHeight>innerHeight-8)y=Math.max(8,r.top-hint.offsetHeight-10);
+ if(y+hint.offsetHeight>innerHeight-8)y=Math.min(r.top-10,hintY-gap)-hint.offsetHeight;
+ if(y<8){
+  // Large controls may leave space only relative to the pointer itself.
+  y=hintY+gap+hint.offsetHeight<=innerHeight-8?hintY+gap:Math.max(8,hintY-gap-hint.offsetHeight);
+ }
  hint.style.left=x+"px";hint.style.top=y+"px";
 }
 document.addEventListener("pointerover",e=>{
@@ -862,16 +889,20 @@ document.addEventListener("pointerover",e=>{
  hideModifierHint();hintTarget=target;hintX=e.clientX;hintY=e.clientY;
  hintTimer=setTimeout(()=>{
   if(hintTarget!==target||!target.isConnected)return;
-  const hint=$("modifierHint");hint.textContent=target.dataset.hint;hint.hidden=false;positionModifierHint();
+  const hint=$("modifierHint"),host=target.closest("dialog[open]")||document.body;
+   if(hint.parentNode!==host)host.append(hint);
+   hint.textContent=target.dataset.hint;hint.hidden=false;positionModifierHint();
  },350);
 });
 document.addEventListener("pointermove",e=>{
  if(!hintTarget)return;
+  if(!hintTarget.isConnected){hideModifierHint();return}
  hintX=e.clientX;hintY=e.clientY;
  if(!$("modifierHint").hidden)positionModifierHint();
 });
 document.addEventListener("pointerout",e=>{if(hintTarget&&!hintTarget.contains(e.relatedTarget))hideModifierHint()});
 document.addEventListener("pointerdown",hideModifierHint);
+ document.addEventListener("close",hideModifierHint,true);
 document.addEventListener("scroll",hideModifierHint,true);
 window.addEventListener("resize",hideModifierHint);
 

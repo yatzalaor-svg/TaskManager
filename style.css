@@ -248,6 +248,12 @@ main{max-width:1440px;padding:12px 14px}
 #taskHistoryDialog{width:70vw;max-width:calc(100vw - 24px);height:min(75vw,90vh);max-height:90vh;padding:18px}
 .task-history-header{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .task-history-header h2{margin:0}
+#taskHistoryPurge{display:flex;flex:1;min-width:0;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px 10px;padding:6px 9px;background:#fff0ef;border:1px solid #e6b8b4;color:#a01b1b;border-radius:7px;font-size:13px}
+#taskHistoryPurgeWarning{flex:1;min-width:100px}
+#taskHistoryPurgeConfirm{color:#a01b1b;border-color:#e6b8b4;font-weight:700}
+#taskHistoryPurgeConfirm:hover{background:#fbdada}
+#taskHistoryPurgeError{flex-basis:100%}
+@media(max-width:650px){.task-history-header:has(#taskHistoryPurge:not([hidden])){flex-wrap:wrap}.task-history-header:has(#taskHistoryPurge:not([hidden])) #taskHistoryPurge{order:1;flex-basis:100%}}
 #taskHistoryName{font-weight:600;overflow-wrap:anywhere}
 .task-history-entry{justify-content:initial;gap:12px;padding:7px 12px}
 .task-history-date{flex:1;min-width:0}
