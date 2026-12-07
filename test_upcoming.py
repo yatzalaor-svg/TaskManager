@@ -19,7 +19,8 @@ def test_upcoming():
                     return c.execute("SELECT id FROM tasks WHERE title=?",(title,)).fetchone()[0]
                 add("Today",1,today)
                 add("Later",1,day(12))
-                add("First",1,day(1))
+                first=add("First",1,day(1))
+                c.execute("UPDATE tasks SET created=? WHERE id=?",("2024-01-02T12:34:56",first))
                 add("Waiting",2,day(1),"waiting")
                 add("Far",2,day(365))
                 deleted=add("Deleted",1,day(3))
@@ -29,6 +30,8 @@ def test_upcoming():
                 before=c.total_changes
                 assert [r["title"] for r in api.upcoming_tasks(c)]==["First","Waiting","Later","Far"]
                 assert [r["title"] for r in api.upcoming_tasks(c,1)]==["First","Later"]
+                assert api.upcoming_tasks(c,1)[0]["created"]=="2024-01-02T12:34:56"
+                assert next(r for r in api.read_state(c,day(1))["tasks"] if r["id"]==first)["created"]=="2024-01-02T12:34:56"
                 assert [r["title"] for r in api.upcoming_tasks(c,2)]==["Waiting","Far"]
                 assert not api.upcoming_tasks(c,3)
                 assert not api.upcoming_tasks(c,99999)

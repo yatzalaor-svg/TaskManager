@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.5"
+VERSION = "6.4.6"
 import sync_engine as sync
 import updates
 import subprocess
@@ -463,7 +463,7 @@ def task_history(c,i):
 
 def upcoming_tasks(c,category_id=None):
     """Read-only list of active tasks planned after the operating day."""
-    sql="""SELECT t.id,t.title,t.notes,t.priority,t.planned,t.start_time,t.end_time,
+    sql="""SELECT t.id,t.title,t.notes,t.priority,t.planned,t.created,t.start_time,t.end_time,
                   k.id AS category_id,k.name AS category_name,k.diary
            FROM tasks t JOIN categories k ON k.id=t.category_id
            WHERE t.planned>? AND t.completed_at IS NULL AND t.deleted_at IS NULL

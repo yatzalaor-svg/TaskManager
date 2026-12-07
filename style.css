@@ -366,8 +366,10 @@ main{max-width:1440px;padding:12px 14px}
 /* Upcoming view only; existing buttons and layouts retain their rules. */
 .category-head .category-upcoming{display:inline-flex;align-items:center;justify-content:center;color:#45676a;border-color:#b9cfcd;font-size:22px;padding:2px 6px;min-width:30px}
 .category-head .category-upcoming svg{width:15px;height:22px;display:block}
-#upcomingDialog{width:70vw;max-width:calc(100vw - 24px);height:min(75vw,90vh);max-height:90vh;padding:18px}
-#upcomingRows{margin-top:12px}
-#upcomingRows .upcoming-main{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
-#upcomingRows .upcoming-main .notes{flex-basis:100%;margin:0}
-#upcomingRows .priority-label{color:var(--priority-color);font-size:13px;font-weight:600}
+/* Upcoming tab uses the compact archive geometry, without completion coloring. */
+.upcoming-row{background:#f5f7f9;border-color:var(--line);cursor:pointer}
+.upcoming-row:hover{background:#eef4f4}
+.upcoming-row:focus-visible{outline:2px solid #5baf9d;outline-offset:1px}
+.upcoming-row .priority-label{color:var(--priority-color);font-size:13px;font-weight:600;flex:none}
+.upcoming-row .upcoming-notes{flex:0 1 auto;min-width:0}
+.upcoming-row>.archive-completion-date{color:var(--muted)}
