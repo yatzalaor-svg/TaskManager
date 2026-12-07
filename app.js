@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.4.4";
+const VERSION="6.4.5";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -188,8 +188,44 @@ function renderWork(c){
 }
 function renderCategorizedWork(c){if(!S.categories.length){c.append(el("div","empty","אין קטגוריות. יש להוסיף קטגוריה כדי להתחיל."));return}const all=filtered(S.tasks).filter(t=>!$("hideWaiting").checked||t.priority!=="waiting");S.categories.forEach((k,i)=>{const box=el("section","category");box.dataset.cat=k.id;const head=el("div","category-head");const list=all.filter(t=>t.category_id===k.id);if($("hideEmpty").checked&&!list.length)return;let up=btn("↑",()=>moveCategory(k.id,-1),"iconbtn","העלאת קטגוריה"),down=btn("↓",()=>moveCategory(k.id,1),"iconbtn","הורדת קטגוריה");up.disabled=i===0;down.disabled=i===S.categories.length-1;
 const ca=add(el("div","category-actions"),up,down,btn("עריכה",()=>openCat(k),"small"),rowIcon("remove",()=>action("category_delete",{id:k.id}),"הסרת קטגוריה"));
-add(head,handle("category",k.id),el("h2","",k.name+(k.diary?" · יומן":"")),btn("+",()=>openEditor(null,k.id),"category-add","הוספת משימה בקטגוריה"),el("span","count",`${list.length} ${k.name}`),ca);box.append(head);
+add(head,handle("category",k.id),el("h2","",k.name+(k.diary?" · יומן":"")),btn("+",()=>openEditor(null,k.id),"category-add","הוספת משימה בקטגוריה"),categoryUpcomingButton(k),el("span","count",`${list.length} ${k.name}`),ca);box.append(head);
 const l=el("div","task-list");if(!list.length)l.append(el("div","empty","אין משימות בתאריך זה"));list.forEach((t,j)=>l.append(renderTask(t,j,list.length)));box.append(l);c.append(box)});}
+// Upcoming scheduled tasks are fetched only when the new dialog is opened.
+function categoryUpcomingButton(k){
+ const b=btn("",()=>openUpcoming(k),"category-add category-upcoming","משימות עתידיות בקטגוריה: "+k.name);
+ const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg"),path=document.createElementNS(ns,"path");
+ svg.setAttribute("viewBox","0 0 24 24");svg.setAttribute("aria-hidden","true");
+ svg.setAttribute("fill","none");svg.setAttribute("stroke","currentColor");svg.setAttribute("stroke-width","1.7");svg.setAttribute("stroke-linecap","round");svg.setAttribute("stroke-linejoin","round");
+ path.setAttribute("d","M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM7 3v4M17 3v4M3 10h18M10 13l3 3-3 3");
+ svg.append(path);b.append(svg);return b;
+}
+let upcomingRequest=0;
+async function openUpcoming(category=null){
+ const dlg=$("upcomingDialog"),body=$("upcomingRows"),token=++upcomingRequest;
+ $("upcomingHeading").textContent=category?"משימות עתידיות — "+category.name:"משימות עתידיות";
+ body.replaceChildren(el("p","muted","טוען משימות…"));
+ if(!dlg.open)dlg.showModal();
+ try{
+  const data=await request("/api/upcoming"+(category?"?category_id="+encodeURIComponent(category.id):""));
+  if(token!==upcomingRequest||!dlg.open)return;
+  const fragment=document.createDocumentFragment();
+  let group=null,day=null;
+  for(const t of data.tasks){
+   if(t.planned!==day){
+    day=t.planned;group=el("section","history-group");
+    group.append(el("h2","",fmt(day,true)));fragment.append(group);
+   }
+   const main=add(el("div","upcoming-main"),el("span","task-title",t.title),
+    category?null:el("span","muted",t.category_name),
+    el("span","priority-label priority-"+t.priority,priorities[t.priority]));
+   if(t.notes)main.append(el("div","notes",t.notes));
+   group.append(add(el("div","history-row upcoming-row"),main,t.diary?scheduleRange(t.start_time,t.end_time):null));
+  }
+  if(!group)fragment.append(el("p","empty","אין משימות עתידיות"));
+  body.replaceChildren(fragment);
+ }catch(e){if(token===upcomingRequest&&dlg.open)body.replaceChildren(el("p","error-text",e.message))}
+}
+$("upcomingTab").onclick=()=>openUpcoming();
 function showCategoryDates(dates,categoryId){
  error("");
  const box=$("categoryDateRows");box.replaceChildren();

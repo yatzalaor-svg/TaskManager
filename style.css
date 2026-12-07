@@ -362,3 +362,12 @@ main{max-width:1440px;padding:12px 14px}
 /* Weekend carryover preferences */
 #settingsDialog label.rollover-check{flex-direction:row;align-items:center;gap:8px}
 #settingsDialog label.rollover-check input{width:auto;min-height:0;margin:0}
+
+/* Upcoming view only; existing buttons and layouts retain their rules. */
+.category-head .category-upcoming{display:inline-flex;align-items:center;justify-content:center;color:#45676a;border-color:#b9cfcd;font-size:22px;padding:2px 6px;min-width:30px}
+.category-head .category-upcoming svg{width:15px;height:22px;display:block}
+#upcomingDialog{width:70vw;max-width:calc(100vw - 24px);height:min(75vw,90vh);max-height:90vh;padding:18px}
+#upcomingRows{margin-top:12px}
+#upcomingRows .upcoming-main{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}
+#upcomingRows .upcoming-main .notes{flex-basis:100%;margin:0}
+#upcomingRows .priority-label{color:var(--priority-color);font-size:13px;font-weight:600}

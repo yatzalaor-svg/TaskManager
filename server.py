@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.4"
+VERSION = "6.4.5"
 import sync_engine as sync
 import updates
 import subprocess
@@ -460,6 +460,20 @@ def task_history(c,i):
     history=rows(c,"""SELECT d.day,d.status,d.event_at,t.future_state FROM tasks t JOIN daily d ON d.task_id=t.id
         WHERE d.hidden=0 AND (t.id=? OR t.continuation_of=?) ORDER BY d.day DESC,d.event_at DESC,t.id DESC""",(root,root))
     return {"title":t["title"],"history":history}
+
+def upcoming_tasks(c,category_id=None):
+    """Read-only list of active tasks planned after the operating day."""
+    sql="""SELECT t.id,t.title,t.notes,t.priority,t.planned,t.start_time,t.end_time,
+                  k.id AS category_id,k.name AS category_name,k.diary
+           FROM tasks t JOIN categories k ON k.id=t.category_id
+           WHERE t.planned>? AND t.completed_at IS NULL AND t.deleted_at IS NULL
+             AND k.deleted=0"""
+    args=[operating_day(c)]
+    if category_id is not None:
+        sql+=" AND t.category_id=?"
+        args.append(category_id)
+    sql+=" ORDER BY t.planned,k.pos,k.id,CASE WHEN k.diary=1 THEN t.start_time END,t.pos,t.id"
+    return rows(c,sql,args)
 
 def read_state(c,day):
     day=dayval(day)
@@ -1274,6 +1288,12 @@ class Handler(BaseHTTPRequestHandler):
             if u.path=="/api/recovery":
                 with LOCK,contextlib.closing(connect()) as c:
                     return self.reply({"items":recovery_list(c)})
+            if u.path=="/api/upcoming":
+                raw=parse_qs(u.query).get("category_id")
+                category_id=int(raw[0]) if raw else None
+                with LOCK,contextlib.closing(connect()) as c:
+                    result=upcoming_tasks(c,category_id)
+                return self.reply({"tasks":result})
             if u.path=="/api/task-history":
                 i=int(parse_qs(u.query).get("id",["0"])[0])
                 with LOCK,contextlib.closing(connect()) as c:
