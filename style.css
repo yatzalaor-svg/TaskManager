@@ -240,6 +240,9 @@ main{max-width:1440px;padding:12px 14px}
 .history-row.history-treated{background:#f0e8fa;border-color:#d2bce8}
 .partial{color:#235f9e}
 .continuation{color:#71438f;font-weight:600}
+.continuation-symbol{color:#17613f}
+.task-status-button,.task-status-button:hover{font:inherit;color:inherit;background:transparent;border:0;padding:0;text-align:right;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.task-status-button:hover{text-decoration:underline}
 .journal-history{font-size:17px;line-height:1;color:#475c70;border:0;background:transparent;padding:2px 5px;flex:none}
 .journal-history:hover{background:#dce7f0}
 #taskHistoryDialog{width:70vw;max-width:calc(100vw - 24px);height:min(75vw,90vh);max-height:90vh;padding:18px}

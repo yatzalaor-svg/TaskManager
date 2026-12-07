@@ -961,6 +961,84 @@ def test_journal_status_edit():
     print("PASS: historical status choices, reopening with/without intervening pending days, removal classification, diary restriction, undo and sync.")
 
 
+def test_current_status_transitions():
+    """Live status changes must update both the journal and the work list."""
+    import datetime as dt
+    original=(api.DATA,api.DB,api.today,api.now)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp); share=base/"shared"; share.mkdir()
+            clock=[dt.date(2031,5,5)]
+            api.today=lambda:clock[0].isoformat()
+            api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,0))
+            def use(name):
+                api.DATA=base/name; api.DB=api.DATA/"tasks.sqlite3"; init_all_days()
+            def act(a,**kw):
+                with contextlib.closing(api.connect()) as c,c:
+                    api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+            def state(day=None):
+                with contextlib.closing(api.connect()) as c,c:
+                    api.rollover(c); return api.read_state(c,day or api.operating_day(c))
+            def add(title,priority="normal"):
+                act("task_add",title=title,category_id=1,planned=api.today(),priority=priority,notes="")
+                return next(t["id"] for t in state()["tasks"] if t["title"]==title)
+            def change(i,old,new,day=None):
+                act("journal_status",id=i,day=day or api.today(),expected_status=old,status=new)
+            def check(i,status,live,day=None):
+                s=state(day)
+                assert next(t["status"] for t in s["daily"] if t["task_id"]==i)==status
+                matches=[t for t in s["tasks"] if t["id"]==i]
+                assert bool(matches)==live,(status,matches)
+                if live: assert matches[0]["status"]==status
+                assert (i in [t["id"] for t in s["archive"]])==(status=="completed")
+            use("a")
+            d=api.today(); nxt=(clock[0]+dt.timedelta(days=1)).isoformat()
+            i=add("live")
+            act("treated_partial",id=i);check(i,"partial",True)
+            act("untreated",id=i);check(i,"pending",True)
+            act("task_delete",id=i);check(i,"cancelled",False)
+            change(i,"cancelled","pending");check(i,"pending",True)
+            change(i,"pending","partial");check(i,"partial",True)
+            change(i,"partial","treated");check(i,"treated",True)
+            change(i,"treated","completed");check(i,"completed",False)
+            change(i,"completed","cancelled");check(i,"cancelled",False)
+            change(i,"cancelled","partial");check(i,"partial",True)
+            act("treated_next",id=i);check(i,"treated",False)
+            assert i in [t["id"] for t in state(nxt)["tasks"]]
+            change(i,"treated","pending");check(i,"pending",True)
+            assert i not in [t["id"] for t in state(nxt)["tasks"]]
+            act("undo");check(i,"treated",False)
+            assert i in [t["id"] for t in state(nxt)["tasks"]]
+            change(i,"treated","partial");check(i,"partial",True)
+            # Synchronize the live restoration with a second device.
+            result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=True))
+            assert not result["error"],result
+            use("b")
+            result=api.sync_request(dict(op="configure",enabled=True,path=str(share),interval=60,startup=True,mode="auto",allow_create=False))
+            assert not result["error"],result
+            check(i,"partial",True)
+            act("task_delete",id=i);check(i,"cancelled",False)
+            change(i,"cancelled","pending");check(i,"pending",True)
+            assert not api.sync_request({"op":"now"})["error"]
+            use("a");assert not api.sync_request({"op":"now"})["error"]
+            check(i,"pending",True)
+            # Editing a removed task from an elapsed day does not revive it.
+            j=add("removed yesterday");act("task_delete",id=j)
+            clock[0]+=dt.timedelta(days=1)
+            change(j,"cancelled","pending",d)
+            assert next(t["status"] for t in state(d)["daily"] if t["task_id"]==j)=="pending"
+            assert j not in [t["id"] for t in state()["tasks"]]
+            # Extended-day treatment continues to use its selected active day.
+            act("extended_day",day=d)
+            act("treated_partial",id=i);check(i,"partial",True,d)
+            act("untreated",id=i);check(i,"pending",True,d)
+            with contextlib.closing(api.connect()) as c:
+                assert c.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+                assert not c.execute("PRAGMA foreign_key_check").fetchall()
+    finally: api.DATA,api.DB,api.today,api.now=original
+    print("PASS: current journal status transitions, partial treatment, restore, undo, sync and extended day.")
+
+
 def test_future_continuation_and_defaults():
     import datetime as dt
     original=(api.DATA,api.DB,api.today,api.now)
@@ -1636,6 +1714,7 @@ if __name__=="__main__":
     test_diary_categories()
     test_diary_overlap_policies()
     test_journal_status_edit()
+    test_current_status_transitions()
 
     test_future_continuation_and_defaults()
     test_default_reminder_sound()

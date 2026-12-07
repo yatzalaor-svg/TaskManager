@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.4.2";
+const VERSION="6.4.3";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -105,7 +105,8 @@ function dropPriorityTask(id,target,after){
  if(i<0)return;list.splice(i+(after?1:0),0,task);storePriorityOrder(task.priority,list);
 }
 function showReorderHint(){const d=$("reorderDialog");if(!d.open)d.showModal()}
-function statusNode(t,day=viewDay){let [label,cls]=statuses[t.status]||statuses.pending;if(t.status==="completed"&&t.future_state==="reopened")label="✓ הושלם, המשך בעתיד";if(t.status==="pending"&&day===S.today){label="○ ממתינה לטיפול";cls="pending"}const x=el("span",cls,label);if(["rescheduled","cancelled"].includes(t.status))x.textContent+=t.event_at?" · טופלה באותו יום":" · לא טופלה";return x}
+function statusContent(x,label,status){if(status==="treated"){x.append(el("span","continuation-symbol",label[0]),document.createTextNode(label.slice(1)))}else x.textContent=label;return x}
+function statusNode(t,day=viewDay){let [label,cls]=statuses[t.status]||statuses.pending;if(t.status==="completed"&&t.future_state==="reopened")label="✓ הושלם, המשך בעתיד";if(t.status==="pending"&&day===S.today){label="○ ממתינה לטיפול";cls="pending"}if(["rescheduled","cancelled"].includes(t.status))label+=t.event_at?" · טופלה באותו יום":" · לא טופלה";return statusContent(el("span",cls),label,t.status)}
 function dueNode(t){if(!t.deadline)return null;let delta=new Date(t.deadline)-new Date(S.work_now||S.server_now);let cls="deadline",prefix="מועד סיום";if(delta<=0){cls="overdue";prefix="⚠ עבר הזמן"}else if(delta<=S.near_hours*3600000){cls="near";prefix="הזמן מתקרב"}const x=el("span",cls);if(cls==="near"){const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");svg.setAttribute("class","hourglass-icon");const path=document.createElementNS(ns,"path");path.setAttribute("d","M5 2.5h10M5 17.5h10M6 3v2.2c0 2.1 2.7 3.3 4 4.8-1.3 1.5-4 2.7-4 4.8V17M14 3v2.2c0 2.1-2.7 3.3-4 4.8 1.3 1.5 4 2.7 4 4.8V17M8 15l2-2 2 2");path.setAttribute("fill","none");path.setAttribute("stroke","currentColor");path.setAttribute("stroke-width","1.5");path.setAttribute("stroke-linecap","round");path.setAttribute("stroke-linejoin","round");svg.append(path);x.append(svg)}x.append(document.createTextNode(prefix+": "+fmtTime(t.deadline)));return x}
 function render(){if(!S||stopped)return; renderSyncBadge(S.sync);renderRelocationNotice(S.sync);$("futureButton").hidden=tab!=="work";$("workVisibility").hidden=tab!=="work"||viewDay<S.today;$("futureButton").textContent="↻ "+S.archive.filter(t=>t.future_state==="pending").length;$("versionLabel").textContent=VERSION; $("extendDay").textContent=S.extended_day?weekdayName(S.extended_day)+" "+hebDate(S.extended_day):"הארך יום";$("extendDay").classList.toggle("active",!!S.extended_day);$("extendDay").setAttribute("aria-pressed",String(!!S.extended_day));$("extendDay").removeAttribute("title");$("extendDay").dataset.hint=S.extended_day?"מצב יום ארוך פעיל: פעולות טיפול משויכות ליום זה. לחץ לסיום או Ctrl + לחיצה לבחירת תאריך.":"הארכת היום מעבר לחצות. Ctrl + לחיצה לבחירת תאריך קודם." ;$("archiveHeader").hidden=tab!=="archive"; $("todayLabel").textContent="היום: "+fmt(S.today,true);$("dateChoose").textContent=fmt(viewDay,true);$("dateBar").hidden=tab==="archive";$("stats").hidden=tab==="archive";$("archiveGrouping").hidden=tab!=="archive";$("journalStatusFilter").hidden=tab!=="history";$("newTask").hidden=tab!=="work"||viewDay<S.today;$("newCat").hidden=tab!=="work"||viewDay<S.today;$("workTab").classList.toggle("active",tab==="work");$("historyTab").classList.toggle("active",tab==="history");$("archiveTab").classList.toggle("active",tab==="archive");
 const h=tab==="work"&&viewDay===S.today&&S.extended_day?S.action_daily:S.daily;let counts=h.reduce((r,t)=>(r[t.status]=(r[t.status]||0)+1,r),{});const stats=$("stats");stats.replaceChildren();if(viewDay>S.today){stats.textContent=`${S.tasks.length} משימות מתוכננות`}else{
@@ -158,7 +159,9 @@ function markDrop(node,y){clearMarks();const hit=findDrop(node,y);if(hit)hit.x.c
 function performDrop(hit){const d=drag;clearDrag();if(!d||!hit)return;if(d.kind==="category"){if(d.id===hit.cat)return;const ids=S.categories.map(c=>c.id).filter(id=>id!==d.id),i=ids.indexOf(hit.cat);ids.splice(i+(hit.after?1:0),0,d.id);action("category_order",{ids});return}
 if(d.id===hit.task)return;if(hit.priority){dropPriorityTask(d.id,hit.task,hit.after);return}const ids=S.tasks.filter(t=>t.category_id===hit.cat&&t.id!==d.id).map(t=>t.id);const i=hit.task?ids.indexOf(hit.task)+(hit.after?1:0):ids.length;ids.splice(i,0,d.id);action("task_order",{id:d.id,category_id:hit.cat,day:viewDay,ids})}
 function handle(kind,id,priority="",disabled=false){const x=el("span","drag "+(priority?"grip-"+priority:""));const dots=el("span","grip-dots");for(let i=0;i<(kind==="category"?4:6);i++)dots.append(el("i"));x.append(dots);x.setAttribute("aria-label","גרירה לשינוי סדר");x.title="גרירה לשינוי סדר";if(disabled){x.classList.add("fixed-grip");x.title="סדר אוטומטי לפי השעות";x.setAttribute("aria-label",x.title)}else attachDrag(x,kind,id);return x}
+let activeJournalById=new Map();
 function renderWork(c){
+ activeJournalById=new Map((viewDay===S.today?(S.extended_day?S.action_daily:S.daily):[]).map(t=>[t.task_id,t]));
  if(priorityView()){
   const flat=el("section","priority-task-list category");
   for(const p of priorityKeys){
@@ -270,7 +273,7 @@ function renderTask(t,j,len){
  const title=el("span","task-title",t.title);title.title=t.title;
  const notes=t.notes?el("span","notes",t.notes):null;if(notes)notes.title=t.notes;
  const due=dueNode(t);if(due)due.title=due.textContent;
- add(meta,btn(priorities[t.priority],()=>openPriority(t),"priority-label priority-"+t.priority,"שינוי עדיפות: "+priorities[t.priority]),due,reminderNode(t),viewDay===S.today&&t.status!=="pending"?statusNode(t):null);
+ add(meta,btn(priorities[t.priority],()=>openPriority(t),"priority-label priority-"+t.priority,"שינוי עדיפות: "+priorities[t.priority]),due,reminderNode(t),viewDay===S.today&&t.status!=="pending"?activeStatusNode(t):null);
  add(main,title,meta,notes);
  const ac=el("div","actions");
  if(viewDay===S.today){
@@ -284,6 +287,14 @@ function renderTask(t,j,len){
  return add(row,handle("task",t.id,t.priority,!!t.diary),main,t.diary?scheduleRange(t.start_time,t.end_time):null,ac)
 }
 function purgeButton(id){return btn("×",()=>action("purge_task",{id}),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון (לא ניתן לבטל)")}
+function activeStatusNode(t){
+ const node=statusNode(t);
+ if(t.diary)return node;
+ const entry=activeJournalById.get(t.id);
+ if(!entry)return node;
+ const button=btn("",()=>openJournalStatus(entry,true),"task-status-button","שינוי מצב טיפול");
+ button.append(...node.childNodes);node.append(button);return node;
+}
 function openJournalStatus(t,fromWork=false){
  const dlg=$("journalEditDialog"),choices=$("journalEditChoices");
  const day=t.day||viewDay;
@@ -291,13 +302,14 @@ function openJournalStatus(t,fromWork=false){
  choices.replaceChildren();
  for(const key of ["completed","partial","treated","pending","cancelled"]){
   const current=key===t.status;
-  const b=btn(statuses[key][0],async()=>{
+  const b=btn("",async()=>{
    if(current){dlg.close();return}
    if(busy)return;
    for(const option of choices.children)option.disabled=true;
    try{await action("journal_status",{id:t.task_id,day,status:key,expected_status:t.status},target,"journalEditDialog")}
    finally{for(const option of choices.children)option.disabled=false}
   },"journal-edit-option history-"+key+(current?" selected":""));
+  statusContent(b,key==="pending"&&day===S.today?"○ ממתינה לטיפול":statuses[key][0],key);
   b.setAttribute("aria-pressed",String(current));
   choices.append(b);
  }
@@ -313,7 +325,8 @@ function historyRow(t,fromWork=false){
   el("span","muted",priorities[t.priority]),t.start_time?scheduleRange(t.start_time,t.end_time):null);
  m.firstChild.title=t.title;
  const completed=t.status==="completed", canQueue=completed&&t.future_state!=="reopened";
- const status=(!canQueue&&(t.diary||(completed&&t.future_state==="reopened")))?statusNode(t):btn(statusNode(t).textContent,async e=>{
+ const node=statusNode(t);
+ const status=(!canQueue&&(t.diary||(completed&&t.future_state==="reopened")))?node:btn("",async e=>{
   if(canQueue&&e.ctrlKey){
    if(t.future_state==="pending"){toast("המשימה כבר ברשימת ההמשך");return}
    if(await action("journal_future",{id:t.task_id,day:t.day},viewDay))toast("המשימה נוספה לרשימת ההמשך בעתיד");
@@ -322,6 +335,7 @@ function historyRow(t,fromWork=false){
   if(!t.diary)openJournalStatus(t,fromWork);
   else toast("Ctrl + לחיצה: הוספה לרשימת ההמשך בעתיד");
  },"journal-status-button "+(statuses[t.status]||statuses.pending)[1],canQueue?(t.diary?"Ctrl + לחיצה: הוספה לרשימת ההמשך בעתיד":"לחיצה רגילה: שינוי מצב טיפול. Ctrl + לחיצה: הוספה לרשימת ההמשך בעתיד"):"שינוי מצב טיפול");
+ if(status!==node)status.append(...node.childNodes);
  const side=add(el("div","journal-status"),status,t.event_at?el("span","muted","שעה: "+t.event_at.slice(11,16)):null);
  const remove=btn("×",e=>{
    if(e.ctrlKey){if(confirm("למחוק את המשימה לצמיתות מכל הימים, מהארכיון ומרשימת המשימות? לא ניתן לבטל באמצעות Ctrl+Z."))action("purge_task",{id:t.task_id,from_journal:true,confirmed:true});}

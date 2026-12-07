@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.2"
+VERSION = "6.4.3"
 import sync_engine as sync
 import updates
 import subprocess
@@ -677,12 +677,42 @@ def journal_status_edit(c,p,td):
     if r["future_state"]=="reopened" and row["status"]=="completed":
         raise ValueError("הושלמה ונפתחה משימת המשך. כדי לשנות את ההשלמה המקורית, יש לבטל תחילה את פתיחת ההמשך.")
     event=day+"T"+(now().strftime("%H:%M:%S") if day==today() else "23:59:59")
+    # The active day is not just a historical classification: its status and
+    # the task's live/terminal state must agree. Do not undo a terminal action
+    # belonging to another day or overwrite real intervening treatment.
+    if day==td and not any(value and value[:10]!=day for value in (r["completed_at"],r["deleted_at"])):
+        event=action_stamp(c)
+        if status=="completed":
+            c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
+            set_completion(c,r,event)
+            return
+        if r["completed_at"]:
+            c.execute("UPDATE tasks SET completed_at=NULL,future_state=NULL WHERE id=?",(i,))
+            c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
+            c.execute("DELETE FROM completion_future WHERE task_id=?",(i,))
+        if status=="cancelled":
+            c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,i))
+        else:
+            cat=r["category_id"]
+            c.execute("UPDATE categories SET deleted=0 WHERE id=? AND deleted=1",(cat,))
+            # A task already carried to the calendar day under extended-day mode
+            # stays there; changing its active status need not rewind rollover.
+            carried=(extended_day(c) and r["planned"]==today() and
+                     not r["completed_at"] and not r["deleted_at"] and row["status"] in ("pending","partial","treated"))
+            if r["planned"]!=day and not carried:
+                if c.execute("SELECT 1 FROM daily WHERE task_id=? AND day>? AND (status!='pending' OR event_at IS NOT NULL) LIMIT 1",(i,day)).fetchone():
+                    raise ValueError("קיימים רישומי טיפול מאוחרים יותר; לא ניתן להחזיר את המשימה ליום זה.")
+                c.execute("DELETE FROM daily WHERE task_id=? AND day>? AND status='pending' AND event_at IS NULL",(i,day))
+                c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(day,next_pos(c,cat,day),i))
+            c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
+        c.execute("UPDATE daily SET status=?,event_at=? WHERE task_id=? AND day=?",
+                  (status,None if status=="pending" else event,i,day))
+        return
     if status=="completed":
         c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
         set_completion(c,r,event)
         return
     reopening=bool(r["completed_at"] and r["completed_at"][:10]==day and row["status"]=="completed")
-    restoring_removed=bool(r["deleted_at"] and r["deleted_at"][:10]==day and row["status"]=="cancelled")
     if reopening:
         c.execute("UPDATE tasks SET completed_at=NULL,deleted_at=NULL,future_state=NULL WHERE id=?",(i,))
         c.execute("DELETE FROM completion_meta WHERE task_id=?",(i,))
@@ -691,9 +721,7 @@ def journal_status_edit(c,p,td):
         # restore them as actual treatment when the user explicitly reopens.
         # Undo and immutable sync versions retain the previous snapshot.
         c.execute("DELETE FROM completion_future WHERE task_id=?",(i,))
-    if restoring_removed:
-        c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
-    if reopening or restoring_removed:
+    if reopening:
         cat=r["category_id"]
         c.execute("UPDATE categories SET deleted=0 WHERE id=?",(cat,))
         k=category(c,cat)
@@ -708,10 +736,7 @@ def journal_status_edit(c,p,td):
                 d+=dt.timedelta(days=1)
             c.executemany("""INSERT OR IGNORE INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,pos,category_pos)
                 VALUES (?,?,?,?,?,?,?,'pending',?,?)""",values)
-    # Past removal is a historical classification. On today's live task it
-    # has the normal removal semantics, unless explicitly undoing completion.
-    if status=="cancelled" and day==td and not reopening and not restoring_removed and not r["completed_at"] and not r["deleted_at"] and r["planned"]==td:
-        c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,i))
+    # Past removal is a historical classification, not a live restoration.
     c.execute("UPDATE daily SET status=?,event_at=? WHERE task_id=? AND day=?",
               (status,None if status=="pending" else event,i,day))
 
