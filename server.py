@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.6"
+VERSION = "6.4.8"
 import sync_engine as sync
 import updates
 import subprocess
@@ -444,6 +444,28 @@ def rollover(c):
 def sync_capture(c,automatic=True):
     if sync.get(c,"workspace") and not sync.get(c,"joining"): sync.capture(c,automatic)
 def rows(c,sql,args=()): return [dict(r) for r in c.execute(sql,args)]
+def continuation_id(i):
+    return 2**52+int(hashlib.sha256(("TaskManager-continuation-v1:"+str(i)).encode()).hexdigest()[:13],16)
+
+def add_continuation_info(c, records, id_key):
+    # Only completed cycles with a scheduled continuation need a lookup.
+    ids={r[id_key] for r in records if r.get("future_state")=="reopened" and (r.get("status","completed")=="completed")}
+    parents={continuation_id(i):i for i in ids}
+    keys=list(parents)
+    links={}
+    for offset in range(0,len(keys),500):
+        part=keys[offset:offset+500]
+        for child in c.execute("SELECT id,planned,completed_at,deleted_at FROM tasks WHERE id IN ("+",".join("?" for _ in part)+")",part):
+            links[parents[child["id"]]]=child
+    active_day=operating_day(c) if links else None
+    for r in records:
+        child=links.get(r[id_key])
+        if child and r.get("future_state")=="reopened" and r.get("status","completed")=="completed":
+            r["continuation_day"]=child["planned"]
+            r["continuation_id"]=child["id"]
+            r["continuation_cancellable"]=not child["completed_at"] and not child["deleted_at"] and child["planned"]>=active_day
+    return records
+
 def journal_rows(c,day):
     # Preserve historical status and metadata, while displaying the canonical
     # task title by ID (including after sync, undo, or restoration).
@@ -451,15 +473,15 @@ def journal_rows(c,day):
         JOIN tasks t ON t.id=d.task_id JOIN categories k ON k.id=t.category_id WHERE d.day=? AND d.hidden=0
         ORDER BY d.category_pos,CASE WHEN t.start_time IS NOT NULL THEN t.start_time END,d.pos,d.task_id""",(day,))
     for r in result: r["title"]=r.pop("current_title")
-    return result
+    return add_continuation_info(c,result,"task_id")
 
 def task_history(c,i):
     t=c.execute("SELECT id,title,continuation_of FROM tasks WHERE id=?",(i,)).fetchone()
     if not t: raise ValueError("המשימה אינה קיימת")
     root=t["continuation_of"] or i
-    history=rows(c,"""SELECT d.day,d.status,d.event_at,t.future_state FROM tasks t JOIN daily d ON d.task_id=t.id
+    history=rows(c,"""SELECT d.day,d.status,d.event_at,t.future_state,t.id AS task_id FROM tasks t JOIN daily d ON d.task_id=t.id
         WHERE d.hidden=0 AND (t.id=? OR t.continuation_of=?) ORDER BY d.day DESC,d.event_at DESC,t.id DESC""",(root,root))
-    return {"title":t["title"],"history":history}
+    return {"title":t["title"],"history":add_continuation_info(c,history,"task_id")}
 
 def upcoming_tasks(c,category_id=None):
     """Read-only list of active tasks planned after the operating day."""
@@ -485,12 +507,18 @@ def read_state(c,day):
             FROM tasks t JOIN categories k ON k.id=t.category_id LEFT JOIN daily d ON d.day=? AND d.task_id=t.id
             WHERE t.completed_at IS NULL AND t.deleted_at IS NULL AND
               (t.planned=? OR (k.diary=0 AND d.status IN ('pending','treated','partial')
-                   AND (d.status!='treated' OR t.planned<=?)))
+                   AND (d.status='pending' OR t.planned<=?)))
             ORDER BY CASE WHEN k.diary=1 THEN t.start_time END,COALESCE(d.pos,t.pos),t.id""",
             (day,day,today()))
         for t in tasks:
             t["registered_for_action"]=True
             t.pop("historical_pos",None)
+    elif day>td:
+        tasks=rows(c,"""SELECT t.*,k.diary,COALESCE(d.status,'pending') status, d.day AS action_day
+          FROM tasks t JOIN categories k ON k.id=t.category_id
+          LEFT JOIN daily d ON d.day=? AND d.task_id=t.id AND d.hidden=0
+          WHERE t.planned=? AND t.completed_at IS NULL AND t.deleted_at IS NULL
+          ORDER BY CASE WHEN k.diary=1 THEN t.start_time END,t.pos,t.id""",(td,day))
     else:
         tasks=rows(c,"""SELECT t.*,k.diary,COALESCE(d.status,'pending') status FROM tasks t JOIN categories k ON k.id=t.category_id LEFT JOIN daily d ON d.day=t.planned AND d.task_id=t.id
           WHERE t.planned=? AND t.completed_at IS NULL AND t.deleted_at IS NULL
@@ -498,6 +526,7 @@ def read_state(c,day):
     daily=journal_rows(c,day)
     archive=rows(c,"""SELECT t.*,COALESCE(d.category_name,k.name) category_name FROM tasks t JOIN categories k ON k.id=t.category_id
       LEFT JOIN daily d ON d.task_id=t.id AND d.day=substr(t.completed_at,1,10) AND d.status='completed' WHERE t.completed_at IS NOT NULL ORDER BY t.completed_at DESC,t.id DESC""")
+    add_continuation_info(c,archive,"id")
     options=rollover_options(c)
     days=rows(c,"""SELECT day, COUNT(*) total,SUM(status='treated') treated,SUM(status='partial') partial,SUM(status='completed') completed,
       SUM(status='pending') pending FROM daily WHERE hidden=0 GROUP BY day ORDER BY day DESC""")
@@ -507,6 +536,8 @@ def read_state(c,day):
 UNDO_TABLES=("settings","categories","tasks","daily","completion_meta","completion_future")
 def record_undo(c,p):
     data={t:rows(c,"SELECT * FROM "+t) for t in UNDO_TABLES}
+    if p.get("action")=="purge_task":
+        data["purge_reminder_delivered"]=rows(c,"SELECT d.token FROM reminder_delivered d JOIN tasks t ON t.reminder_token=d.token WHERE t.id=?",(p.get("id"),))
     c.execute("INSERT INTO undo_log(day,action,task_id,payload) VALUES (?,?,?,?)",
               (operating_day(c),p.get("action"),p.get("id"),json.dumps(data,ensure_ascii=False)))
     c.execute("DELETE FROM undo_log WHERE id NOT IN (SELECT id FROM undo_log ORDER BY id DESC LIMIT 20)")
@@ -525,6 +556,8 @@ def undo(c):
     if pin: c.execute("INSERT INTO settings VALUES ('extended_day',?)",(pin,))
     c.execute("DELETE FROM settings WHERE key='sync_conflict_policy'")
     if policy: c.execute("INSERT INTO settings VALUES ('sync_conflict_policy',?)",(policy[0],))
+    for receipt in data.get("purge_reminder_delivered",[]):
+        c.execute("INSERT OR IGNORE INTO reminder_delivered(token) VALUES (?)",(receipt["token"],))
     c.execute("DELETE FROM undo_log WHERE id=?",(r["id"],))
     normalize_completed_history(c)
 def completion_value(value):
@@ -641,10 +674,14 @@ def dispatch(c,p):
         return
     last=c.execute("SELECT * FROM undo_log ORDER BY id DESC LIMIT 1").fetchone()
     if p.get("action")=="purge_task":
-        if p.get("from_journal") and p.get("confirmed") is not True: raise ValueError("נדרש אישור למחיקה לצמיתות")
-        act(c,p)
-        # Remove all snapshots containing the permanently deleted task, without restoring it later.
-        c.execute("DELETE FROM undo_log")
+        if p.get("from_journal") or p.get("from_work"):
+            if p.get("confirmed") is not True: raise ValueError("נדרש אישור למחיקה לצמיתות")
+            record_undo(c,p)
+            act(c,p)
+        else:
+            # Preserve the separate archive delete behavior.
+            act(c,p)
+            c.execute("DELETE FROM undo_log")
         return
     if p.get("action")=="completion_cancel":
         if last and last["action"]=="complete" and last["task_id"]==p.get("id") and last["id"]==p.get("undo_id"):
@@ -713,7 +750,8 @@ def journal_status_edit(c,p,td):
             # stays there; changing its active status need not rewind rollover.
             carried=(extended_day(c) and r["planned"]==today() and
                      not r["completed_at"] and not r["deleted_at"] and row["status"] in ("pending","partial","treated"))
-            if r["planned"]!=day and not carried:
+            keep_future=(p.get("keep_planned") is True and p.get("view_day")==r["planned"] and r["planned"]>td and not r["completed_at"] and not r["deleted_at"])
+            if r["planned"]!=day and not carried and not keep_future:
                 if c.execute("SELECT 1 FROM daily WHERE task_id=? AND day>? AND (status!='pending' OR event_at IS NOT NULL) LIMIT 1",(i,day)).fetchone():
                     raise ValueError("קיימים רישומי טיפול מאוחרים יותר; לא ניתן להחזיר את המשימה ליום זה.")
                 c.execute("DELETE FROM daily WHERE task_id=? AND day>? AND status='pending' AND event_at IS NULL",(i,day))
@@ -819,7 +857,7 @@ def act(c,p):
         day,start,end=schedule_times(c,cat,day,r["start_time"],r["end_time"])
         # One immutable continuation ID per completed cycle, even if two
         # disconnected computers reopen the same completion independently.
-        ident=2**52+int(hashlib.sha256(("TaskManager-continuation-v1:"+str(r["id"])).encode()).hexdigest()[:13],16)
+        ident=continuation_id(r["id"])
         if c.execute("SELECT 1 FROM tasks WHERE id=?",(ident,)).fetchone():
             raise ValueError("משימת ההמשך כבר קיימת.")
         delta=dt.date.fromisoformat(day)-dt.date.fromisoformat(r["planned"])
@@ -831,6 +869,18 @@ def act(c,p):
                      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                   (ident,cat,r["title"],r["notes"],r["priority"],day,deadline,next_pos(c,cat,day),r["created"],reminder,token,start,end,r["continuation_of"] or r["id"]))
         c.execute("UPDATE tasks SET future_state='reopened' WHERE id=?",(r["id"],))
+    elif a=="future_remove":
+        r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL AND future_state='pending'",(p.get("id"),)).fetchone()
+        if not r: raise ValueError("המשימה אינה ברשימת ההמשך.")
+        c.execute("UPDATE tasks SET future_state=NULL WHERE id=?",(r["id"],))
+    elif a=="future_cancel":
+        r=c.execute("SELECT * FROM tasks WHERE id=? AND completed_at IS NOT NULL AND future_state='reopened'",(p.get("id"),)).fetchone()
+        if not r: raise ValueError("משימת ההמשך אינה קיימת.")
+        child=c.execute("SELECT * FROM tasks WHERE id=?",(continuation_id(r["id"]),)).fetchone()
+        if not child or child["planned"]!=p.get("expected_day") or child["planned"]<td or child["completed_at"] or child["deleted_at"] or c.execute("SELECT 1 FROM daily WHERE task_id=? AND (status!='pending' OR event_at IS NOT NULL)",(child["id"],)).fetchone():
+            raise ValueError("לא ניתן לבטל המשך שכבר טופל, הושלם, הוסר או השתנה. יש לרענן.")
+        purge_task_data(c,child)
+        c.execute("UPDATE tasks SET future_state=NULL WHERE id=?",(r["id"],))
     elif a=="recover_task":
         recover_task(c,p)
     elif a=="journal_hide":
@@ -887,7 +937,15 @@ def act(c,p):
         if a in ("treated_next","treated_schedule") and diary_category(c,r["category_id"]):
             raise ValueError("משימות יומן אינן מועברות באמצעות Ctrl או Alt. אפשר לסמן נדרש המשך באמצעות Shift.")
         event=action_stamp(c)
-        if pin:
+        early=a!="task_delete" and r["planned"]>td and p.get("view_day")==r["planned"]
+        if early:
+            # The planned date stays unchanged for ordinary treatment. Record
+            # the actual action on the operating day, even under extended day.
+            if a!="complete":
+                k=category(c,r["category_id"])
+                c.execute("""INSERT OR IGNORE INTO daily(day,task_id,title,category_name,category_id,priority,deadline,status,pos,category_pos)
+                    VALUES (?,?,?,?,?,?,?,'pending',?,?)""",(target,r["id"],r["title"],k["name"],k["id"],r["priority"],r["deadline"],r["pos"],k["pos"]))
+        elif pin:
             if not c.execute("SELECT 1 FROM daily WHERE day=? AND task_id=?",(pin,r["id"])).fetchone():
                 raise ValueError("משימה זו לא רשומה ביום זה, בטל מצב 'הארך יום' לפני סימון פעולות במשימה זו")
         elif a!="task_delete" and r["planned"]!=td:
@@ -904,7 +962,7 @@ def act(c,p):
                 if pin or r["planned"]==td:
                     c.execute("UPDATE daily SET status='cancelled' WHERE day=? AND task_id=?",(target,r["id"]))
         elif a=="complete":
-            set_completion(c,r,pin+"T23:59:59" if pin else event)
+            set_completion(c,r,pin+"T23:59:59" if pin and not early else event)
             c.execute("UPDATE tasks SET future_state=? WHERE id=?",("pending" if p.get("future") is True else None,r["id"]))
         elif a=="treated_schedule":
             # A postponed task is still treated on its action day. Never create
@@ -937,7 +995,10 @@ def act(c,p):
             else:
                 c.execute("UPDATE daily SET status=?,event_at=?,hidden=0 WHERE day=? AND task_id=?",("partial" if a=="treated_partial" else "treated",event,target,r["id"]))
         else:
-            c.execute("UPDATE daily SET status='pending',event_at=NULL WHERE day=? AND task_id=?",(target,r["id"]))
+            if early:
+                c.execute("DELETE FROM daily WHERE day=? AND task_id=?",(target,r["id"]))
+            else:
+                c.execute("UPDATE daily SET status='pending',event_at=NULL WHERE day=? AND task_id=?",(target,r["id"]))
     elif a=="purge_task":
         i=p.get("id")
         if pin and p.get("from_work") and not c.execute("SELECT 1 FROM daily WHERE day=? AND task_id=?",(pin,i)).fetchone():
@@ -1333,8 +1394,8 @@ class Handler(BaseHTTPRequestHandler):
                 if sync.get(c,"workspace") and p.get("sync_revision")!=sync.get(c,"revision",0): raise ValueError("הנתונים השתנו בעקבות סנכרון. יש לרענן את הדף ולנסות שוב.")
                 c.execute("BEGIN IMMEDIATE"); rollover(c); sync_capture(c); c.commit()
                 daily_backup()
-                if p.get("action")=="purge_task" and p.get("from_journal") and p.get("confirmed") is True:
-                    backup(DATA/"backups"/("before-journal-delete-"+now().strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:8]+".sqlite3"))
+                if p.get("action")=="purge_task" and (p.get("from_journal") or p.get("from_work")) and p.get("confirmed") is True:
+                    backup(DATA/"backups"/(("before-journal-delete-" if p.get("from_journal") else "before-work-delete-")+now().strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:8]+".sqlite3"))
                 c.execute("BEGIN IMMEDIATE"); dispatch(c,p); sync_capture(c,p.get("action")=="extended_day"); result=read_state(c,operating_day(c) if p.get("action")=="extended_day" else p.get("view_day") or operating_day(c)); result["undo_id"]=(c.execute("SELECT MAX(id) FROM undo_log").fetchone()[0]); c.commit()
                 try: daily_backup(force=True)
                 except Exception as e:

@@ -373,3 +373,8 @@ main{max-width:1440px;padding:12px 14px}
 .upcoming-row .priority-label{color:var(--priority-color);font-size:13px;font-weight:600;flex:none}
 .upcoming-row .upcoming-notes{flex:0 1 auto;min-width:0}
 .upcoming-row>.archive-completion-date{color:var(--muted)}
+
+/* Continuation queue actions: preserve the existing option appearance. */
+.future-list-row{display:flex;align-items:center;gap:6px}
+.future-list-row .future-option{flex:1;min-width:0}
+.future-list-row .iconbtn,.future-list-row .journal-delete{flex-shrink:0}

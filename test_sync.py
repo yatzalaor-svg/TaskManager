@@ -1658,11 +1658,31 @@ def test_journal_hide_extended_recovery():
             assert visible(k,d0) and not visible(k,d1)
             assert any(x["id"]==k for x in state()["archive"])
             use("a")
-            # Explicit hard delete requires confirmation and cannot be undone.
+            # Both work and journal hard deletes require confirmation and support undo.
             try: act("purge_task",id=i,from_journal=True)
             except ValueError: pass
             else: raise AssertionError("Unconfirmed purge accepted")
-            act("purge_task",id=i,from_journal=True,confirmed=True)
+            try: act("purge_task",id=i,from_work=True)
+            except ValueError: pass
+            else: raise AssertionError("Unconfirmed work purge accepted")
+            def snapshot(i):
+                return [q("SELECT * FROM "+table+" WHERE "+key+"=? ORDER BY "+order,(i,))
+                        for table,key,order in (("tasks","id","id"),("daily","task_id","day"),
+                                                ("completion_meta","task_id","task_id"),("completion_future","task_id","task_id"))]
+            before_i,before_k=snapshot(i),snapshot(k)
+            undo_count=q("SELECT COUNT(*) AS n FROM undo_log")[0]["n"]
+            act("purge_task",id=i,from_work=True,confirmed=True)
+            assert not any(snapshot(i))
+            assert q("SELECT COUNT(*) AS n FROM undo_log")[0]["n"]==min(20,undo_count+1)
+            act("purge_task",id=k,from_journal=True,confirmed=True)
+            assert not any(snapshot(k))
+            # The deletion reaches the second device before Undo.
+            sync_now();use("b");sync_now();assert not q("SELECT * FROM tasks WHERE id IN (?,?)",(i,k))
+            use("a");act("undo");assert snapshot(k)==before_k and not any(snapshot(i))
+            act("undo");assert snapshot(i)==before_i
+            sync_now();use("b");sync_now()
+            assert snapshot(i)==before_i and snapshot(k)==before_k
+            use("a");act("purge_task",id=i,from_journal=True,confirmed=True)
             act("purge_task",id=k,from_journal=True,confirmed=True)
             sync_now();use("b");sync_now();assert not q("SELECT * FROM tasks WHERE id IN (?,?)",(i,k))
             use("a");recover(i);recover(k)
@@ -1695,6 +1715,15 @@ def test_journal_hide_extended_recovery():
             other=add("untouched")
             recover(x)
             assert {r["id"] for r in state()["tasks"]}=={x,other}
+            reminder=add("delivered reminder",reminder_at=d1+"T14:00")
+            token=q("SELECT reminder_token FROM tasks WHERE id=?",(reminder,))[0]["reminder_token"]
+            with contextlib.closing(api.connect()) as c,c:
+                c.execute("INSERT INTO reminder_delivered(token) VALUES (?)",(token,))
+            act("purge_task",id=reminder,from_work=True,confirmed=True)
+            assert not q("SELECT * FROM reminder_delivered WHERE token=?",(token,))
+            act("undo")
+            assert q("SELECT reminder_token FROM tasks WHERE id=?",(reminder,))[0]["reminder_token"]==token
+            assert q("SELECT * FROM reminder_delivered WHERE token=?",(token,))
             assert not q("PRAGMA foreign_key_check")
         finally: api.DATA,api.DB,api.today,api.now=original
     print("PASS: day-only hide, undo, two-device sync, archive integrity, confirmed purge, selective recovery from sync and backup, extended-day new tasks and rollover.")
