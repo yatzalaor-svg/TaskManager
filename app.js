@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.4.8";
+const VERSION="6.4.9";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -299,6 +299,7 @@ function showCategoryDates(dates,categoryId){
  for(const d of dates||[])box.append(btn(fmt(d,true),async()=>{$("categoryDatesDialog").close();tab="work";$("byPriority").checked=false;await load(d);document.querySelector(`.category[data-cat="${categoryId}"]`)?.scrollIntoView({block:"start"})},"category-date-option"));
  $("categoryDatesDialog").showModal();
 }
+function treatmentButtonStatus(t){return viewDay>S.today&&!t.action_day?"pending":t.status}
 function treatTask(t,e){
  if(t.diary&&(e.altKey||e.ctrlKey)){toast("משימת יומן אינה מועברת ליום אחר. לסימון נדרש המשך לחץ Shift.");return}
  if(e.altKey){
@@ -308,7 +309,8 @@ function treatTask(t,e){
   openDate(defaultDay,d=>action("treated_schedule",{id:t.id,day:d,source_day:source},originView),min,null,"טופל היום — לאיזה יום להעביר?");
   return;
  }
- action(e.ctrlKey?"treated_next":e.shiftKey?(t.status==="treated"?"untreated":"treated"):(["treated","partial"].includes(t.status)?"untreated":"treated_partial"),{id:t.id});
+ const status=treatmentButtonStatus(t);
+ action(e.ctrlKey?"treated_next":e.shiftKey?(status==="treated"?"untreated":"treated"):(["treated","partial"].includes(status)?"untreated":"treated_partial"),{id:t.id});
 }
 function rowIcon(kind,fn,label){
  const b=btn("",fn,"iconbtn row-icon "+kind+"-icon",label),ns="http://www.w3.org/2000/svg";
@@ -380,7 +382,7 @@ function renderTask(t,j,len){
  add(main,title,meta,notes);
  const ac=el("div","actions");
  if(viewDay>=S.today){
-  add(ac,btn(["treated","partial"].includes(t.status)?"ביטול טיפול":"טופל היום",e=>treatTask(t,e),"small treated",t.diary?"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך. משימת יומן אינה עוברת ליום אחר.":"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך (נשאר היום). Ctrl + לחיצה: נדרש המשך והעבר למחר. Alt + לחיצה: נדרש המשך והעבר לתאריך לבחירה."),btn("✓ הושלם",e=>completeNow(t,e),"small complete","לחיצה רגילה: הושלם. Ctrl + לחיצה: הושלם והוסף לרשימת המשימות להמשך בעתיד."));
+  add(ac,btn(["treated","partial"].includes(treatmentButtonStatus(t))?"ביטול טיפול":"טופל היום",e=>treatTask(t,e),"small treated",t.diary?"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך. משימת יומן אינה עוברת ליום אחר.":"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך (נשאר היום). Ctrl + לחיצה: נדרש המשך והעבר למחר. Alt + לחיצה: נדרש המשך והעבר לתאריך לבחירה."),btn("✓ הושלם",e=>completeNow(t,e),"small complete","לחיצה רגילה: הושלם. Ctrl + לחיצה: הושלם והוסף לרשימת המשימות להמשך בעתיד."));
  }
  let up=btn("↑",()=>moveTask(t,-1),"iconbtn","העלאת משימה"),down=btn("↓",()=>moveTask(t,1),"iconbtn","הורדת משימה");
  const blocked=!canReorder();
@@ -389,7 +391,7 @@ function renderTask(t,j,len){
  add(ac,rowIcon("duplicate",()=>openDuplicate(t),"שכפל משימה"),up,down,btn("עריכה",()=>openEditor(t),"small"),rowIcon("remove",e=>e.ctrlKey?openTaskHistory(t,true,true):action("task_delete",{id:t.id,from_work:true}),t.priority==="waiting"?"הסרה רגילה: ללא רישום אם לא טופלה; אחרת כמו משימה רגילה. Ctrl + לחיצה: מחיקה לצמיתות":"הסרה רגילה: שמירה ביומן. Ctrl + לחיצה: מחיקה לצמיתות מכל הימים ומהארכיון"));
  return add(row,handle("task",t.id,t.priority,!!t.diary),main,t.diary?scheduleRange(t.start_time,t.end_time):null,ac)
 }
-function purgeButton(id){return btn("×",()=>action("purge_task",{id}),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון (לא ניתן לבטל)")}
+function purgeButton(t){return btn("×",()=>openTaskHistory(t,true,false,true),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון לאחר אישור")}
 function activeStatusNode(t){
  const node=statusNode(t);
  if(t.diary)return node;
@@ -481,8 +483,8 @@ function historyRow(t,fromWork=false){
  return add(r,m,side,btn("↺",()=>openTaskHistory(t),"journal-history","היסטוריית טיפול במשימה"),remove)
 }
 let historyRequest=0;
-async function openTaskHistory(t,confirmPurge=false,fromWork=false){
- const taskId=fromWork?t.id:t.task_id;
+async function openTaskHistory(t,confirmPurge=false,fromWork=false,fromArchive=false){
+ const taskId=fromWork||fromArchive?t.id:t.task_id;
  const dlg=$("taskHistoryDialog"),token=++historyRequest,body=$("taskHistoryRows");
  const panel=$("taskHistoryPurge"),approve=$("taskHistoryPurgeConfirm"),feedback=$("taskHistoryPurgeError");
  const close=dlg.querySelector("[data-close]");
@@ -494,7 +496,7 @@ async function openTaskHistory(t,confirmPurge=false,fromWork=false){
    if(approve.disabled||busy||stopped||token!==historyRequest||!dlg.open)return;
    approve.disabled=true;close.disabled=true;feedback.hidden=true;
    try{
-    if(await action("purge_task",{id:taskId,...(fromWork?{from_work:true}:{from_journal:true}),confirmed:true},target,"taskHistoryDialog"))return;
+    if(await action("purge_task",{id:taskId,...(fromArchive?{from_archive:true}:fromWork?{from_work:true}:{from_journal:true}),confirmed:true},target,"taskHistoryDialog"))return;
     feedback.textContent=$("error").textContent||"המחיקה לא אושרה. יש לנסות שוב.";
     feedback.hidden=false;
    }finally{close.disabled=false;if(dlg.open&&token===historyRequest)approve.disabled=false}
@@ -557,7 +559,7 @@ function renderArchive(c){
    const details=[[t.category_name,""],[priorities[t.priority],""],...(created?[[created," archive-created"]]:[])];
    for(const [detail,cls] of details){const text=el("span","muted archive-detail"+cls,detail);text.title=detail;const dot=el("span","archive-dot","•");dot.setAttribute("aria-hidden","true");add(m,dot,text)}
    const date=archiveGroup==="day"?null:el("span","archive-completion-date",fmt(t.completed_at.slice(0,10)));
-   box.append(add(el("div","history-row history-completed archive-row"),m,date,...(t.future_state==="reopened"&&t.continuation_day?[...continuationStatus(t),el("span","done"," · "+t.completed_at.slice(11,16))]:[el("span","done",(t.future_state==="reopened"?"✓ הושלם, המשך בעתיד":"✓ הושלמה")+" · "+t.completed_at.slice(11,16))]),btn("עריכת מועד השלמה",()=>openCompletion(t),"small"),purgeButton(t.id)))
+   box.append(add(el("div","history-row history-completed archive-row"),m,date,...(t.future_state==="reopened"&&t.continuation_day?[...continuationStatus(t),el("span","done"," · "+t.completed_at.slice(11,16))]:[el("span","done",(t.future_state==="reopened"?"✓ הושלם, המשך בעתיד":"✓ הושלמה")+" · "+t.completed_at.slice(11,16))]),btn("עריכת מועד השלמה",()=>openCompletion(t),"small"),btn("↺",()=>openTaskHistory(t,false,false,true),"journal-history","היסטוריית טיפול במשימה"),purgeButton(t)))
   }c.append(box)
  }
  if(!list.length)c.append(el("div","empty","אין משימות שהושלמו להצגה."));

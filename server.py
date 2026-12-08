@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.8"
+VERSION = "6.4.9"
 import sync_engine as sync
 import updates
 import subprocess
@@ -425,7 +425,13 @@ def rollover(c):
     if last>current:
         raise ValueError("שעון המחשב הוחזר לאחור. יש לתקן את התאריך לפני שינוי הנתונים.")
     # Undo snapshots never cross an automatic day transition.
-    if last<current: c.execute("DELETE FROM undo_log")
+    if last<current:
+        c.execute("DELETE FROM undo_log")
+        # Drop obsolete local view markers, but retain valid historical
+        # markers: an earlier day can be extended again.
+        c.execute("""DELETE FROM settings WHERE key>='treatment_view:' AND key<'treatment_view;'
+          AND NOT EXISTS (SELECT 1 FROM daily WHERE day=substr(settings.key,16,10)
+             AND task_id=CAST(substr(settings.key,27) AS INTEGER))""")
     earliest=c.execute("SELECT MIN(planned) FROM tasks WHERE "+active_sql()+" AND (category_id IN (SELECT id FROM categories WHERE diary=0) OR NOT EXISTS (SELECT 1 FROM daily d WHERE d.task_id=tasks.id AND d.day=tasks.planned))").fetchone()[0]
     if earliest and earliest<last: last=earliest
     # Visit every calendar day: explicitly scheduled weekend tasks still
@@ -497,28 +503,90 @@ def upcoming_tasks(c,category_id=None):
     sql+=" ORDER BY t.planned,k.pos,k.id,CASE WHEN k.diary=1 THEN t.start_time END,t.pos,t.id"
     return rows(c,sql,args)
 
+# Presentation context, not a journal status. The extended day is a local
+# mode; preserve the distinction between a local carry-over and an explicit
+# early action without introducing a new sync field or altering historic rows.
+def treatment_view_key(day,i):
+    return "treatment_view:"+day+":"+str(i)
+
+def remember_treatment_view(c,day,i,mode):
+    key=treatment_view_key(day,i)
+    if mode is None:
+        c.execute("DELETE FROM settings WHERE key=?",(key,))
+        return
+    r=c.execute("SELECT t.planned,d.status,d.event_at FROM tasks t JOIN daily d ON d.task_id=t.id WHERE t.id=? AND d.day=?",(i,day)).fetchone()
+    if r:
+        c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(key,json.dumps([mode,*r],ensure_ascii=False)))
+
+def treatment_view_modes(c,day):
+    prefix="treatment_view:"+day+":"
+    result={}
+    for key,value in c.execute("SELECT key,value FROM settings WHERE key>=? AND key<?",(prefix,prefix[:-1]+";")):
+        try:
+            mode,planned,status,event=json.loads(value)
+            result[int(key[len(prefix):])]=(mode,planned,status,event)
+        except (ValueError,TypeError):
+            continue
+    # An upgrade can take place mid-session: recover explicit transfers
+    # still in the legacy undo log without modifying historical data.
+    seen=set()
+    for r in c.execute("""SELECT action,task_id FROM undo_log WHERE day=? AND task_id IS NOT NULL
+        ORDER BY id DESC""",(day,)):
+        i=r["task_id"]
+        if i in seen: continue
+        seen.add(i)
+        if i not in result and r["action"] in ("treated_next","treated_schedule"):
+            result[i]=("legacy_move",None,"treated",None)
+    return result
+
 def read_state(c,day):
     day=dayval(day)
     td=operating_day(c)
     pin=extended_day(c)
     cats=rows(c,"SELECT * FROM categories WHERE deleted=0 ORDER BY pos,id")
+    modes=treatment_view_modes(c,td) if pin or day>td else {}
+    def mode_for(t):
+        marker=modes.get(t["id"])
+        if marker:
+            mode,planned,status,event=marker
+            if mode=="legacy_move" and t["status"]=="treated":
+                return "move"
+            if (status,event)==(t["status"],t.get("action_event")):
+                if mode in ("early","early_existing") and day>td and planned!=t["planned"]:
+                    return "move"
+                return mode
+        return None
     if pin and day==td:
-        tasks=rows(c,"""SELECT t.*,k.diary,COALESCE(d.status,'pending') status,d.pos AS historical_pos
+        tasks=rows(c,"""SELECT t.*,k.diary,COALESCE(d.status,'pending') status,d.pos AS historical_pos,d.event_at AS action_event
             FROM tasks t JOIN categories k ON k.id=t.category_id LEFT JOIN daily d ON d.day=? AND d.task_id=t.id
             WHERE t.completed_at IS NULL AND t.deleted_at IS NULL AND
               (t.planned=? OR (k.diary=0 AND d.status IN ('pending','treated','partial')
                    AND (d.status='pending' OR t.planned<=?)))
             ORDER BY CASE WHEN k.diary=1 THEN t.start_time END,COALESCE(d.pos,t.pos),t.id""",
             (day,day,today()))
+        tasks=[t for t in tasks if not (t["planned"]!=day and mode_for(t) in ("move","early","early_existing"))]
         for t in tasks:
+            t.pop("action_event",None)
             t["registered_for_action"]=True
             t.pop("historical_pos",None)
     elif day>td:
-        tasks=rows(c,"""SELECT t.*,k.diary,COALESCE(d.status,'pending') status, d.day AS action_day
+        tasks=rows(c,"""SELECT t.*,k.diary,COALESCE(d.status,'pending') status,d.day AS action_day,
+                 d.event_at AS action_event,COALESCE(own.status,'pending') AS planned_status,own.day AS planned_journal_day
           FROM tasks t JOIN categories k ON k.id=t.category_id
           LEFT JOIN daily d ON d.day=? AND d.task_id=t.id AND d.hidden=0
+          LEFT JOIN daily own ON own.day=t.planned AND own.task_id=t.id AND own.hidden=0
           WHERE t.planned=? AND t.completed_at IS NULL AND t.deleted_at IS NULL
           ORDER BY CASE WHEN k.diary=1 THEN t.start_time END,t.pos,t.id""",(td,day))
+        for t in tasks:
+            mode=mode_for(t)
+            # A pinned-day action must never bleed into a different day's
+            # row. Only explicitly early treatment may be shown there.
+            if mode in ("move","stay") or (pin and mode not in ("early","early_existing") and (t["planned_journal_day"] or t["status"]=="treated")):
+                t["status"]=t["planned_status"]
+                t["action_day"]=None
+            t.pop("planned_status")
+            t.pop("planned_journal_day")
+            t.pop("action_event")
     else:
         tasks=rows(c,"""SELECT t.*,k.diary,COALESCE(d.status,'pending') status FROM tasks t JOIN categories k ON k.id=t.category_id LEFT JOIN daily d ON d.day=t.planned AND d.task_id=t.id
           WHERE t.planned=? AND t.completed_at IS NULL AND t.deleted_at IS NULL
@@ -530,7 +598,7 @@ def read_state(c,day):
     options=rollover_options(c)
     days=rows(c,"""SELECT day, COUNT(*) total,SUM(status='treated') treated,SUM(status='partial') partial,SUM(status='completed') completed,
       SUM(status='pending') pending FROM daily WHERE hidden=0 GROUP BY day ORDER BY day DESC""")
-    return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=journal_rows(c,pin) if pin else daily,server_now=stamp(),work_now=action_stamp(c),rollover_friday=options[4],rollover_saturday=options[5],day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
+    return dict(version=VERSION, sync=sync.status(c), reminder_status=REMINDER_STATUS, undo_available=bool(c.execute("SELECT 1 FROM undo_log LIMIT 1").fetchone()), sound_names={k: (c.execute("SELECT name FROM sounds WHERE id=(SELECT value FROM settings WHERE key=?)",("sound_"+k,)).fetchone() or ["צליל ברירת מחדל"])[0] for k in ("high","normal","low")}, today=td,calendar_today=today(),extended_day=pin,action_daily=journal_rows(c,pin) if pin and pin!=day else daily,server_now=stamp(),work_now=action_stamp(c),rollover_friday=options[4],rollover_saturday=options[5],day=day,categories=cats,tasks=tasks,daily=daily,archive=archive,days=days,near_hours=int(c.execute("SELECT value FROM settings WHERE key='near_hours'").fetchone()[0]))
 
 # User actions are atomic; snapshots exclude immutable sound blobs and delivered reminders.
 UNDO_TABLES=("settings","categories","tasks","daily","completion_meta","completion_future")
@@ -674,12 +742,12 @@ def dispatch(c,p):
         return
     last=c.execute("SELECT * FROM undo_log ORDER BY id DESC LIMIT 1").fetchone()
     if p.get("action")=="purge_task":
-        if p.get("from_journal") or p.get("from_work"):
+        if p.get("from_journal") or p.get("from_work") or p.get("from_archive"):
             if p.get("confirmed") is not True: raise ValueError("נדרש אישור למחיקה לצמיתות")
             record_undo(c,p)
             act(c,p)
         else:
-            # Preserve the separate archive delete behavior.
+            # Legacy internal calls without a UI source retain their existing semantics.
             act(c,p)
             c.execute("DELETE FROM undo_log")
         return
@@ -759,6 +827,12 @@ def journal_status_edit(c,p,td):
             c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
         c.execute("UPDATE daily SET status=?,event_at=? WHERE task_id=? AND day=?",
                   (status,None if status=="pending" else event,i,day))
+        if status in ("partial","treated"):
+            old_view=treatment_view_modes(c,day).get(i)
+            early_mode="early_existing" if old_view and old_view[0]=="early_existing" else "early"
+            remember_treatment_view(c,day,i,early_mode if keep_future else "stay" if extended_day(c) else None)
+        else:
+            remember_treatment_view(c,day,i,None)
         return
     if status=="completed":
         c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
@@ -938,7 +1012,13 @@ def act(c,p):
             raise ValueError("משימות יומן אינן מועברות באמצעות Ctrl או Alt. אפשר לסמן נדרש המשך באמצעות Shift.")
         event=action_stamp(c)
         early=a!="task_delete" and r["planned"]>td and p.get("view_day")==r["planned"]
+        early_existing=False
         if early:
+            old_view=treatment_view_modes(c,target).get(r["id"])
+            if old_view and old_view[0] in ("early","early_existing"):
+                early_existing=old_view[0]=="early_existing"
+            elif pin:
+                early_existing=bool(c.execute("SELECT 1 FROM daily WHERE day=? AND task_id=?",(target,r["id"])).fetchone())
             # The planned date stays unchanged for ordinary treatment. Record
             # the actual action on the operating day, even under extended day.
             if a!="complete":
@@ -995,10 +1075,16 @@ def act(c,p):
             else:
                 c.execute("UPDATE daily SET status=?,event_at=?,hidden=0 WHERE day=? AND task_id=?",("partial" if a=="treated_partial" else "treated",event,target,r["id"]))
         else:
-            if early:
+            if early and not early_existing:
                 c.execute("DELETE FROM daily WHERE day=? AND task_id=?",(target,r["id"]))
             else:
                 c.execute("UPDATE daily SET status='pending',event_at=NULL WHERE day=? AND task_id=?",(target,r["id"]))
+        if a in ("treated_next","treated_schedule"):
+            remember_treatment_view(c,target,r["id"],"move")
+        elif a in ("treated","treated_partial"):
+            remember_treatment_view(c,target,r["id"],("early_existing" if early_existing else "early") if early else "stay" if pin else None)
+        elif a in ("untreated","complete","task_delete"):
+            remember_treatment_view(c,target,r["id"],None)
     elif a=="purge_task":
         i=p.get("id")
         if pin and p.get("from_work") and not c.execute("SELECT 1 FROM daily WHERE day=? AND task_id=?",(pin,i)).fetchone():
@@ -1393,9 +1479,13 @@ class Handler(BaseHTTPRequestHandler):
                 if sync.get(c,"joining"): raise ValueError("יש להמתין לסנכרון הראשוני לפני שינוי נתונים")
                 if sync.get(c,"workspace") and p.get("sync_revision")!=sync.get(c,"revision",0): raise ValueError("הנתונים השתנו בעקבות סנכרון. יש לרענן את הדף ולנסות שוב.")
                 c.execute("BEGIN IMMEDIATE"); rollover(c); sync_capture(c); c.commit()
+                if p.get("action")=="purge_task" and not (p.get("from_journal") or p.get("from_work") or p.get("from_archive")):
+                    raise ValueError("נדרש אישור למחיקה לצמיתות")
                 daily_backup()
-                if p.get("action")=="purge_task" and (p.get("from_journal") or p.get("from_work")) and p.get("confirmed") is True:
-                    backup(DATA/"backups"/(("before-journal-delete-" if p.get("from_journal") else "before-work-delete-")+now().strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:8]+".sqlite3"))
+                if p.get("action")=="purge_task" and (p.get("from_journal") or p.get("from_work") or p.get("from_archive")):
+                    if p.get("confirmed") is not True: raise ValueError("נדרש אישור למחיקה לצמיתות")
+                    source="archive" if p.get("from_archive") else "journal" if p.get("from_journal") else "work"
+                    backup(DATA/"backups"/(("before-"+source+"-delete-")+now().strftime("%Y%m%d-%H%M%S")+"-"+uuid.uuid4().hex[:8]+".sqlite3"))
                 c.execute("BEGIN IMMEDIATE"); dispatch(c,p); sync_capture(c,p.get("action")=="extended_day"); result=read_state(c,operating_day(c) if p.get("action")=="extended_day" else p.get("view_day") or operating_day(c)); result["undo_id"]=(c.execute("SELECT MAX(id) FROM undo_log").fetchone()[0]); c.commit()
                 try: daily_backup(force=True)
                 except Exception as e:
