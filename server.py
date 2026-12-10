@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.9"
+VERSION = "6.4.10"
 import sync_engine as sync
 import updates
 import subprocess
@@ -1404,6 +1404,30 @@ def update_worker():
     except Exception as e: safe_log("Update worker:",repr(e),flush=True)
 
 
+WORK_VISIBILITY_KEYS = {"showCompleted", "byPriority", "hideWaiting", "hideEmpty"}
+WORK_VISIBILITY_LOCK = threading.Lock()
+
+def valid_work_visibility(record):
+    return (isinstance(record,dict) and type(record.get("revision")) is int
+            and 0 < record["revision"] <= 9007199254740991
+            and isinstance(record.get("values"),dict) and set(record["values"]) == WORK_VISIBILITY_KEYS
+            and all(type(v) is bool for v in record["values"].values()))
+
+def read_work_visibility():
+    try:
+        record=updates.read_json(DATA/"work-visibility.json")
+        return record if valid_work_visibility(record) else None
+    except (OSError, ValueError):
+        return None
+
+def save_work_visibility(record):
+    if not valid_work_visibility(record): raise ValueError("העדפות תצוגה אינן תקינות")
+    with WORK_VISIBILITY_LOCK:
+        previous=read_work_visibility()
+        if previous is None or record["revision"]>previous["revision"]:
+            updates.atomic(DATA/"work-visibility.json",updates.jsonbytes(record))
+    return {"saved":True}
+
 class Handler(BaseHTTPRequestHandler):
     def send_bytes(self,data,ctype="application/json; charset=utf-8",code=200,extra=None):
         self.send_response(code); self.send_header("Content-Type",ctype); self.send_header("Content-Length",str(len(data)))
@@ -1428,9 +1452,11 @@ class Handler(BaseHTTPRequestHandler):
                 file,typ={"/":("index.html","text/html"),"/app.js":("app.js","application/javascript"),"/style.css":("style.css","text/css"),"/favicon.ico":("favicon.ico","image/x-icon")}[u.path]
                 return self.send_bytes((BASE/file).read_bytes(),typ+"; charset=utf-8")
             if u.path=="/api/state":
+                params=parse_qs(u.query)
                 with LOCK,contextlib.closing(connect()) as c:
                     c.execute("BEGIN IMMEDIATE"); rollover(c)
-                    sync_capture(c); result=read_state(c,parse_qs(u.query).get("day",[operating_day(c)])[0]); c.commit(); daily_backup()
+                    sync_capture(c); result=read_state(c,params.get("day",[operating_day(c)])[0]); c.commit(); daily_backup()
+                if params.get("work_visibility")==["1"]: result["work_visibility"]=read_work_visibility()
                 return self.reply(result)
             if u.path=="/api/recovery":
                 with LOCK,contextlib.closing(connect()) as c:
@@ -1466,7 +1492,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK: self.reply({"stopping":True})
             return
         if STOP_EVENT.is_set(): return self.reply({"error":"התוכנה מתעדכנת או נסגרת. נסה שוב לאחר הפעלה."},503)
-        if self.path not in ("/api/action","/api/sync","/api/update"): return self.reply({"error":"Not found"},404)
+        if self.path not in ("/api/action","/api/sync","/api/update","/api/work-visibility"): return self.reply({"error":"Not found"},404)
         try:
             n=int(self.headers.get("Content-Length","0"))
             if not 0<n<=23000000: raise ValueError("בקשה לא תקינה")
@@ -1474,6 +1500,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(p,dict): raise ValueError("בקשה לא תקינה")
             if self.path=="/api/sync": return self.reply(sync_request(p))
             if self.path=="/api/update": return self.reply(update_request(p))
+            if self.path=="/api/work-visibility": return self.reply(save_work_visibility(p))
             with LOCK,contextlib.closing(connect()) as c:
                 if STOP_EVENT.is_set(): return self.reply({"error":"התוכנה נסגרת. השינוי לא נשמר."},503)
                 if sync.get(c,"joining"): raise ValueError("יש להמתין לסנכרון הראשוני לפני שינוי נתונים")
