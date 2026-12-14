@@ -1,4 +1,4 @@
-"""Browser regression tests for 6.4.12; run with Playwright and Chromium installed.
+"""Browser regression tests for 6.4.13; run with Playwright and Chromium installed.
 No runtime dependencies are added to Task Manager. All data is temporary.
 """
 import contextlib
@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent
 DAY, PAST, FUTURE = "2026-12-10", "2026-12-09", "2026-12-11"
 IDS = ["showCompleted", "byPriority", "hideWaiting", "hideEmpty"]
 
-def fixtures():
+def fixtures(include_diary=False):
     original = api.DATA, api.DB, api.today, api.now
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -41,6 +41,12 @@ def fixtures():
                 current = add("Completed today", DAY)
                 act("complete", id=current, view_day=DAY)
                 future = add("Future task", FUTURE)
+                if include_diary:
+                    act("category_add",name="Diary",diary=True)
+                    cat=c.execute("SELECT id FROM categories WHERE diary=1").fetchone()[0]
+                    act("task_add",title="Diary today",category_id=cat,planned=DAY,priority="normal",start_time="14:00",end_time="15:00",deadline=FUTURE+"T18:00")
+                    diary=c.execute("SELECT id FROM tasks WHERE title='Diary today'").fetchone()[0]
+                    act("treated_partial",id=diary)
                 states = {day: api.read_state(c,day) for day in [PAST,DAY,FUTURE]}
                 return states, old, current, future
         finally:
@@ -69,7 +75,7 @@ def make_page(browser, root, states, version, storage=None):
             return {"status":200,"data":{"title":entries[0]["title"],"history":entries},"version":version}
         if u.path=="/api/action":
             payload=json.loads(options["body"])
-            assert payload["action"] in ("treated_next","treated_schedule"), payload
+            assert payload["action"] in ("treated_next","treated_schedule","journal_status"), payload
             return {"status":200,"data":dict(states[payload["view_day"]],version=version),"version":version}
         if u.path=="/api/work-visibility":
             return {"status":200,"data":api.save_work_visibility(json.loads(options["body"])),"version":version}
@@ -128,6 +134,12 @@ def run(old_root=None):
         css="e=>{const s=getComputedStyle(e);return ['fontSize','lineHeight','color','backgroundColor','borderTopWidth','borderRadius','padding','height','width'].map(k=>s[k])}"
         xCss=xb.evaluate(css)
         assert hb.evaluate("e=>getComputedStyle(e).backgroundColor")==xCss[3]
+        assert hb.locator("svg").get_attribute("viewBox")=="0 0 16 16"
+        assert hb.locator("svg path").count()==1
+        assert hb.bounding_box()["width"]==xb.bounding_box()["width"]
+        assert hb.bounding_box()["height"]==xb.bounding_box()["height"]
+        # Preserve the shared action-column alignment with the category header.
+        assert abs(xb.bounding_box()["x"]-page.locator(".category-actions .remove-icon").first.bounding_box()["x"])<1
         hb.click()
         page.wait_for_function("document.querySelectorAll('#taskHistoryRows .task-history-entry').length>0")
         assert page.locator("#taskHistoryPurge").evaluate("e=>e.hidden")
@@ -259,6 +271,41 @@ def run(old_root=None):
             print("PERF",json.dumps({"old_median_ms":statistics.median(measurements[0]),"new_median_ms":statistics.median(measurements[1]),"n_each":len(measurements[0])}))
             assert not old_errors, old_errors
             old_ctx.close()
+        ctx.close()
+        # A separate fixture exercises the actual diary controls, without
+        # affecting the ordinary 200-task performance comparison above.
+        diary_states,*_=fixtures(True)
+        ctx,page,errors,requests,_=make_page(browser,ROOT,diary_states,api.VERSION)
+        diary_row=page.locator(".task").filter(has_text="Diary today")
+        ident=diary_row.get_attribute("data-task")
+        assert diary_row.locator(".task-status-button").count()==1
+        diary_row.locator(".task-status-button").click()
+        assert page.locator("#journalEditChoices button").count()==5
+        page.locator("#journalEditChoices .history-treated").click()
+        page.wait_for_function("!busy")
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url==='/api/action').at(-1).body.status")=="treated"
+        page.locator("#historyTab").click()
+        journal=page.locator(f'.journal-row[data-task="{ident}"]')
+        journal.get_by_role("button",name="שינוי מצב טיפול").click()
+        assert page.locator("#journalEditChoices button").count()==5
+        page.locator("#journalEditChoices .history-completed").click()
+        page.wait_for_function("!busy")
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url==='/api/action').at(-1).body.status")=="completed"
+        page.locator("#workTab").click()
+        diary_row.locator(".treated").click(modifiers=["Control"])
+        page.wait_for_function("!busy")
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url==='/api/action').at(-1).body.action")=="treated_next"
+        diary_row.locator(".treated").click(modifiers=["Alt"])
+        assert page.locator("#dateNative").input_value()=="2026-12-14"
+        page.locator('#dateDialog [data-close]').click()
+        diary_row.get_by_role("button",name="עריכה").click()
+        assert page.locator("#scheduleFields").is_visible() and page.locator("#deadlineFields").is_visible()
+        assert page.locator("#taskCat option").count()>1
+        page.locator("#taskCat").select_option("1")
+        assert not page.locator("#scheduleFields").is_visible() and page.locator("#deadlineFields").is_visible()
+        page.locator('#editor [data-close]').click()
+        assert not errors,errors
+        print("PASS: diary work/journal status buttons, Ctrl/Alt, deadline and category editor")
         ctx.close()
         browser.close()
 

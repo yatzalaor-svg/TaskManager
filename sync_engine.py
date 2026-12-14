@@ -125,7 +125,7 @@ _MISSING=object()
 def _flow_key(k):
     return k[0] in ("planned","terminal","day")
 
-def _inflate(entity, fields):
+def _inflate(entity, fields, c=None):
     fields={k:v for k,v in fields.items() if v is not _MISSING}
     if entity.startswith("category:"): return {k[1]:v for k,v in fields.items()}
     if not entity.startswith("task:"): return fields.get(("value",))
@@ -144,10 +144,21 @@ def _inflate(entity, fields):
         if not r.get("hidden"): r.pop("hidden",None)
         r.update(day=day,task_id=t["id"],status=value[0],event_at=value[1])
         daily.append(r)
-    # Discard only unattended waiting snapshots before the new planned date.
-    # Real treatment/completion and old non-waiting history are retained.
-    daily=[r for r in daily if not (r.get("priority")=="waiting" and r["status"]=="pending"
-                                    and r["event_at"] is None and r["day"]<t["planned"])]
+    # Discard unattended waiting snapshots of ordinary tasks before the new
+    # planned date, not diary records (including before a category conversion).
+    diary_categories={}
+    def historic_diary(r):
+        k=r.get("category_id")
+        if k is None or k==t["category_id"] or c is None: return False
+        if k not in diary_categories:
+            cat=c.execute("SELECT diary FROM categories WHERE id=?",(k,)).fetchone()
+            if cat is not None: diary_categories[k]=bool(cat[0])
+            else:
+                old=c.execute("SELECT body FROM sync_versions WHERE entity=? AND body!='null' ORDER BY id DESC LIMIT 1",("category:"+str(k),)).fetchone()
+                diary_categories[k]=bool(old and json.loads(old[0]).get("diary"))
+        return diary_categories[k]
+    daily=[r for r in daily if not (start is None and r.get("priority")=="waiting" and r["status"]=="pending"
+                                    and r["event_at"] is None and r["day"]<t["planned"] and not historic_diary(r))]
     # Completion is one linked operation: preserve exactly one completion
     # record, and keep later journal entries only in the restoration stash.
     if t["completed_at"]:
@@ -340,7 +351,7 @@ def merge_body(c,entity,h,policy):
                 dest=ch.get(("planned",))
                 if isinstance(dest,str) and k[1]<dest and k not in flat[j]:
                     fields[k]=_MISSING;break
-    return _inflate(entity,fields)
+    return _inflate(entity,fields,c)
 
 def winner(c,h):
     # Only used to display/select a snapshot when old unresolved data is
@@ -627,9 +638,12 @@ def materialize(c):
                 c.execute("INSERT OR IGNORE INTO sounds VALUES (?,?,?)",(v["id"],v["name"],raw))
                 c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(k,v["id"]))
         else: raise ValueError("הגדרה לא מוכרת")
+    # Explicit rescheduling removes superseded rows at the source. A past
+    # pending classification can now be an intentional journal edit. Future
+    # pending rows on a diary moved back are not scheduled appointments.
     c.execute("""DELETE FROM daily WHERE status='pending' AND event_at IS NULL AND EXISTS
         (SELECT 1 FROM tasks t JOIN categories k ON k.id=t.category_id
-         WHERE t.id=daily.task_id AND k.diary=1 AND t.planned<>daily.day)""")
+         WHERE t.id=daily.task_id AND k.diary=1 AND t.planned<daily.day)""")
     resolve_diary_overlaps(c)
     changed=cur!=records(c)
     if changed:

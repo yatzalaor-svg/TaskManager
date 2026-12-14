@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.12"
+VERSION = "6.4.13"
 import sync_engine as sync
 import updates
 import subprocess
@@ -393,7 +393,7 @@ def prune_waiting_history(c):
     # unattended waiting records from earlier days are excluded.
     c.execute("""DELETE FROM daily WHERE priority='waiting' AND status='pending'
         AND event_at IS NULL AND EXISTS (SELECT 1 FROM tasks t
-        WHERE t.id=daily.task_id AND daily.day<t.planned AND NOT EXISTS (SELECT 1 FROM categories k WHERE k.id=t.category_id AND k.diary=1))""")
+        WHERE t.id=daily.task_id AND daily.day<t.planned AND NOT EXISTS (SELECT 1 FROM categories k WHERE k.id IN (t.category_id,daily.category_id) AND k.diary=1))""")
 
 def next_pos(c,cat,day):
     return c.execute("SELECT COALESCE(MAX(pos),-1)+1 FROM tasks WHERE category_id=? AND planned=? AND "+active_sql(),(cat,day)).fetchone()[0]
@@ -788,8 +788,9 @@ def journal_status_edit(c,p,td):
         raise ValueError("מצב טיפול או תאריך לא תקין")
     row=c.execute("SELECT * FROM daily WHERE task_id=? AND day=? AND hidden=0",(i,day)).fetchone()
     r=c.execute("SELECT * FROM tasks WHERE id=?",(i,)).fetchone()
-    if not row or not r or diary_category(c,r["category_id"]):
-        raise ValueError("אפשר לשנות סיווג רק ברישום של משימה רגילה.")
+    if not row or not r:
+        raise ValueError("רישום הטיפול אינו קיים בתאריך זה")
+    is_diary=bool(r["start_time"] is not None)
     if row["status"]!=p.get("expected_status"):
         raise ValueError("מצב הטיפול השתנה. יש לרענן ולנסות שוב.")
     if row["status"]==status: return
@@ -802,6 +803,8 @@ def journal_status_edit(c,p,td):
     if day==td and not any(value and value[:10]!=day for value in (r["completed_at"],r["deleted_at"])):
         event=action_stamp(c)
         if status=="completed":
+            if is_diary and r["deleted_at"]:
+                schedule_times(c,r["category_id"],r["planned"],r["start_time"],r["end_time"],i)
             c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
             set_completion(c,r,event)
             return
@@ -816,14 +819,17 @@ def journal_status_edit(c,p,td):
             c.execute("UPDATE categories SET deleted=0 WHERE id=? AND deleted=1",(cat,))
             # A task already carried to the calendar day under extended-day mode
             # stays there; changing its active status need not rewind rollover.
-            carried=(extended_day(c) and r["planned"]==today() and
+            carried=(not is_diary and extended_day(c) and r["planned"]==today() and
                      not r["completed_at"] and not r["deleted_at"] and row["status"] in ("pending","partial","treated"))
             keep_future=(p.get("keep_planned") is True and p.get("view_day")==r["planned"] and r["planned"]>td and not r["completed_at"] and not r["deleted_at"])
             if r["planned"]!=day and not carried and not keep_future:
                 if c.execute("SELECT 1 FROM daily WHERE task_id=? AND day>? AND (status!='pending' OR event_at IS NOT NULL) LIMIT 1",(i,day)).fetchone():
                     raise ValueError("קיימים רישומי טיפול מאוחרים יותר; לא ניתן להחזיר את המשימה ליום זה.")
                 c.execute("DELETE FROM daily WHERE task_id=? AND day>? AND status='pending' AND event_at IS NULL",(i,day))
+                if is_diary: schedule_times(c,cat,day,r["start_time"],r["end_time"],i)
                 c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(day,next_pos(c,cat,day),i))
+            elif is_diary and r["deleted_at"]:
+                schedule_times(c,cat,r["planned"],r["start_time"],r["end_time"],i)
             c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
         c.execute("UPDATE daily SET status=?,event_at=? WHERE task_id=? AND day=?",
                   (status,None if status=="pending" else event,i,day))
@@ -835,6 +841,8 @@ def journal_status_edit(c,p,td):
             remember_treatment_view(c,day,i,None)
         return
     if status=="completed":
+        if is_diary and r["deleted_at"]:
+            schedule_times(c,r["category_id"],r["planned"],r["start_time"],r["end_time"],i)
         c.execute("UPDATE tasks SET deleted_at=NULL WHERE id=?",(i,))
         set_completion(c,r,event)
         return
@@ -851,9 +859,12 @@ def journal_status_edit(c,p,td):
         cat=r["category_id"]
         c.execute("UPDATE categories SET deleted=0 WHERE id=?",(cat,))
         k=category(c,cat)
+        # Reopening a historical completion is an explicit action, not automatic rollover.
+        # Diary tasks get today's slot only if the same hours are free; no invented intervening days.
+        if is_diary: schedule_times(c,cat,td,r["start_time"],r["end_time"],i)
         pos=next_pos(c,cat,td)
         c.execute("UPDATE tasks SET planned=?,pos=? WHERE id=?",(td,pos,i))
-        if status!="treated" and r["priority"]!="waiting":
+        if not is_diary and status!="treated" and r["priority"]!="waiting":
             d=dt.date.fromisoformat(day)+dt.timedelta(days=1)
             end=dt.date.fromisoformat(td)
             values=[]
@@ -892,20 +903,15 @@ def act(c,p):
             old=task(c,p.get("id"))
             if pin and day==pin and old["planned"]!=pin and c.execute("SELECT 1 FROM daily WHERE day=? AND task_id=?",(pin,old["id"])).fetchone():
                 day=old["planned"]
-            if cat!=old["category_id"] and (diary_category(c,cat) or diary_category(c,old["category_id"])):
-                raise ValueError("לא ניתן להעביר משימה אל קטגוריית יומן או ממנה.")
         # A past slot needs approval only when newly created or its schedule changes.
-        changed_slot=(a=="task_add" or (day,p.get("start_time"),p.get("end_time"))!=(old["planned"],old["start_time"],old["end_time"]))
+        changed_slot=(a=="task_add" or (cat,day,p.get("start_time"),p.get("end_time"))!=(old["category_id"],old["planned"],old["start_time"],old["end_time"]))
         day,start,end=schedule_times(c,cat,day,p.get("start_time"),p.get("end_time"),p.get("id") if a=="task_edit" else None,
             push=p.get("schedule_push"),position=p.get("schedule_position"),layout=p.get("schedule_layout"),confirm_past=(p.get("confirm_past") is True) if changed_slot else None)
-        if diary_category(c,cat): deadline=old["deadline"] if a=="task_edit" else None
         if a=="task_add":
             c.execute("INSERT INTO tasks(id,category_id,title,notes,priority,planned,deadline,pos,created,reminder_at,reminder_token,start_time,end_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",(sync.uid(c,"tasks"),cat,title,notes,priority,day,deadline,next_pos(c,cat,day),stamp(),reminder,uuid.uuid4().hex if reminder else None,start,end))
         else:
             r=task(c,p.get("id"))
-            if day!=r["planned"] and diary_category(c,cat):
-                c.execute("DELETE FROM daily WHERE task_id=? AND day<>? AND status='pending' AND event_at IS NULL",(r["id"],day))
-            elif day!=r["planned"]:
+            if day!=r["planned"]:
                 # A new planned date supersedes all earlier journal entries for this task.
                 earlier=c.execute("SELECT 1 FROM daily WHERE task_id=? AND day<? LIMIT 1",(r["id"],day)).fetchone()
                 if earlier and p.get("confirm_history_reset") is not True:
@@ -1008,8 +1014,6 @@ def act(c,p):
     elif a in ("treated","treated_partial","treated_next","treated_schedule","untreated","complete","task_delete"):
         r=task(c,p.get("id"))
         target=pin or td
-        if a in ("treated_next","treated_schedule") and diary_category(c,r["category_id"]):
-            raise ValueError("משימות יומן אינן מועברות באמצעות Ctrl או Alt. אפשר לסמן נדרש המשך באמצעות Shift.")
         event=action_stamp(c)
         early=a!="task_delete" and r["planned"]>td and p.get("view_day")==r["planned"]
         early_existing=False
@@ -1035,7 +1039,7 @@ def act(c,p):
             # Explicit treatment survives ordinary removal, as for other priorities.
             handled=c.execute("""SELECT 1 FROM daily WHERE task_id=?
                 AND (status IN ('treated','partial','completed') OR event_at IS NOT NULL) LIMIT 1""",(r["id"],)).fetchone()
-            if r["priority"]=="waiting" and not handled and not diary_category(c,r["category_id"]):
+            if r["priority"]=="waiting" and not handled and not (r["start_time"] is not None and c.execute("SELECT 1 FROM daily WHERE task_id=? AND day<>? LIMIT 1",(r["id"],target)).fetchone()):
                 purge_task_data(c,r,forget_reminder=False)
             else:
                 c.execute("UPDATE tasks SET deleted_at=? WHERE id=?",(event,r["id"]))
@@ -1052,6 +1056,8 @@ def act(c,p):
             nxt=dayval(p.get("day"))
             if nxt<=target or nxt<td:
                 raise ValueError("יש לבחור תאריך אחרי יום הטיפול שאינו לפני יום העבודה הפעיל.")
+            if r["start_time"] is not None and nxt!=r["planned"]:
+                schedule_times(c,r["category_id"],nxt,r["start_time"],r["end_time"],r["id"])
             # In extended-day mode there can already be journal records from
             # automatic rollover. Remove only pending records; never erase real
             # intervening actions or silently overwrite a concurrent treatment.
@@ -1066,6 +1072,8 @@ def act(c,p):
                 c.execute("UPDATE daily SET status='treated',event_at=COALESCE(event_at,?),hidden=0 WHERE day=? AND task_id=?",(event,target,r["id"]))
                 # Follow the same eligible days as automatic rollover.
                 nxt=next_rollover_day(target,rollover_options(c))
+                if r["start_time"] is not None and nxt!=r["planned"]:
+                    schedule_times(c,r["category_id"],nxt,r["start_time"],r["end_time"],r["id"])
                 # An extended day may already have pending gap rows (e.g. after
                 # a change of work-day settings). Preserve real intervening treatment.
                 if pin and c.execute("SELECT 1 FROM daily WHERE task_id=? AND day>? AND day<? AND (status!='pending' OR event_at IS NOT NULL) LIMIT 1",(r["id"],target,nxt)).fetchone():

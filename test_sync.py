@@ -778,10 +778,14 @@ def test_diary_categories():
             for start,end in [("08:59","09:30"),("07:00","09:30"),("09:00","09:00"),("10:00","09:00"),("", "12:00"),("24:00","25:00")]:
                 reject(lambda:add("invalid",start,end))
             reject(lambda:act("task_edit",id=early,**payload("early","08:30","09:30")))
-            reject(lambda:act("task_edit",id=early,**payload("early",None,None,category_id=1)))
+            act("task_edit",id=early,**payload("early",None,None,category_id=1))
+            assert q("SELECT category_id,start_time,end_time FROM tasks WHERE id=?",(early,))==[{"category_id":1,"start_time":None,"end_time":None}]
+            act("undo")
             reject(lambda:act("task_order",id=early,category_id=cat,day=api.today(),ids=[early,next_one,late]))
             reject(lambda:act("task_order",id=ordinary,category_id=cat,day=api.today(),ids=[early,next_one,late,ordinary]))
-            reject(lambda:act("treated_next",id=early))
+            act("treated_next",id=early)
+            assert q("SELECT planned FROM tasks WHERE id=?",(early,))==[{"planned":"2030-01-11"}]
+            act("undo")
             act("treated_partial",id=early);act("complete",id=next_one)
             reject(lambda:add("completed overlap","09:15","09:30"))
             d0=api.today();configure(True);use("b");configure()
@@ -939,15 +943,17 @@ def test_journal_status_edit():
             assert hist(continuation)==[(d0,"treated"),(td,"pending")]
             change(removed,d0,"completed","cancelled")
             assert hist(removed)==[(d0,"cancelled"),("2031-05-02","pending"),("2031-05-03","pending"),(td,"pending")]
-            try:change(diary,d0,"pending","partial")
-            except ValueError:pass
-            else:raise AssertionError("Diary status edit accepted")
+            change(diary,d0,"pending","partial")
+            assert hist(diary)==[(d0,"partial")]
+            act("undo");assert hist(diary)==[(d0,"pending")]
+            change(diary,d0,"pending","partial")
             try:change(partial,d0,"completed","treated")
             except ValueError:pass
             else:raise AssertionError("Stale status edit accepted")
             sync_now();use("b");sync_now()
             assert hist(partial)==[(d0,"partial"),("2031-05-02","pending"),("2031-05-03","pending"),(td,"pending")]
             assert hist(continuation)==[(d0,"treated"),(td,"pending")]
+            assert hist(diary)==[(d0,"partial")]
             for i in (partial,continuation,removed):
                 assert q("SELECT planned,completed_at,deleted_at FROM tasks WHERE id=?",(i,))==[{"planned":td,"completed_at":None,"deleted_at":None}]
             # Completing a historical row must replace that date and suppress
@@ -958,7 +964,7 @@ def test_journal_status_edit():
             assert hist(partial)[-1]==(td,"pending")
             assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}] and not q("PRAGMA foreign_key_check")
     finally:api.DATA,api.DB,api.today,api.now=original
-    print("PASS: historical status choices, reopening with/without intervening pending days, removal classification, diary restriction, undo and sync.")
+    print("PASS: historical status choices, reopening with/without intervening pending days, removal classification, diary status changes, undo and sync.")
 
 
 def test_current_status_transitions():
@@ -1333,14 +1339,14 @@ def test_diary_push_and_past_confirmation():
             use("a");create("new","13:45","14:15",schedule_push="down",deadline=day+"T23:59")
             expected=times()
             assert expected["B"]==("14:15","14:45") and expected["C"]==("14:45","15:15"),expected
-            assert q("SELECT deadline FROM tasks WHERE title='new'")==[{"deadline":None}]
+            assert q("SELECT deadline FROM tasks WHERE title='new'")==[{"deadline":day+"T23:59"}]
             sync_now();use("b");sync_now()
             assert times()==expected,(times(),expected)
             cat=drag_cat;assert times()==drag_expected,(times(),drag_expected)
             assert q("PRAGMA integrity_check")==[{"integrity_check":"ok"}]
             assert not q("PRAGMA foreign_key_check")
         finally:api.DATA,api.DB,api.today,api.now=original
-    print("PASS: diary cascade both directions, past confirmation, undo, fixed completions, day boundaries, atomic failure, no new deadline, sync.")
+    print("PASS: diary cascade both directions, past confirmation, undo, fixed completions, day boundaries, atomic failure, optional deadline, sync.")
 
 
 def test_journal_future_queue():
@@ -1754,6 +1760,119 @@ def test_journal_hide_extended_recovery():
         finally: api.DATA,api.DB,api.today,api.now=original
     print("PASS: day-only hide, undo, two-device sync, archive integrity, confirmed purge, selective recovery from sync and backup, extended-day new tasks and rollover.")
 
+def test_diary_parity():
+    """Diary appointments use normal treatment actions without automatic carryover."""
+    import datetime as dt
+    original=api.DATA,api.DB,api.today,api.now
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base=Path(tmp);share=base/'shared';share.mkdir()
+            start=dt.date(2030,1,10);clock=[start]
+            def day(n):return (start+dt.timedelta(days=n)).isoformat()
+            api.today=lambda:clock[0].isoformat()
+            api.now=lambda:dt.datetime.combine(clock[0],dt.time(12,0))
+            def use(name):
+                api.DATA=base/name;api.DB=api.DATA/'tasks.sqlite3';api.init()
+            def act(a,**kw):
+                with contextlib.closing(api.connect()) as c,c:
+                    api.rollover(c);api.sync_capture(c);api.dispatch(c,dict(action=a,**kw));api.sync_capture(c,False)
+            def q(sql,args=()):
+                with contextlib.closing(api.connect()) as c:return [dict(r) for r in c.execute(sql,args)]
+            def hist(i):return [(r['day'],r['status']) for r in q('SELECT day,status FROM daily WHERE task_id=? ORDER BY day',(i,))]
+            def task(i):return q('SELECT * FROM tasks WHERE id=?',(i,))[0]
+            def state(d):
+                with contextlib.closing(api.connect()) as c:return api.read_state(c,d)
+            def change(i,d,old,new):act('journal_status',id=i,day=d,expected_status=old,status=new)
+            def add(title,h,n=0,priority='normal'):
+                act('task_add',title=title,category_id=cat,planned=day(n),priority=priority,start_time=f'{h:02d}:00',end_time=f'{h:02d}:30',confirm_past=True,notes='keep',deadline=day(10)+'T18:00',reminder_at=day(9)+'T09:00')
+                return q('SELECT id FROM tasks WHERE title=?',(title,))[0]['id']
+            def advance(n):
+                clock[0]=start+dt.timedelta(days=n)
+                with contextlib.closing(api.connect()) as c,c:api.rollover(c);api.sync_capture(c)
+            def config(create):
+                r=api.sync_request(dict(op='configure',enabled=True,path=str(share),interval=60,startup=True,mode='auto',allow_create=create));assert not r['error'],r
+            def sync():
+                r=api.sync_request({'op':'now'});assert not r['error'],r
+            def reject(fn):
+                try:fn()
+                except api.ScheduleConflict:return
+                raise AssertionError('Conflicting appointment accepted')
+            use('a');act('category_add',name='Diary',diary=True);cat=q('SELECT id FROM categories WHERE diary=1')[0]['id']
+            normal=add('untouched',8);waiting=add('waiting',9,priority='waiting');partial=add('partial',10);done=add('done',11)
+            ctrl=add('ctrl',13,priority='waiting');alt=add('alt',14);blocked=add('blocked',15);add('occupied',15,3)
+            # Current journal changes restore or terminate the real task, with Undo.
+            change(partial,day(0),'pending','partial');change(partial,day(0),'partial','treated')
+            change(partial,day(0),'treated','cancelled');assert task(partial)['deleted_at']
+            change(partial,day(0),'cancelled','pending');assert not task(partial)['deleted_at']
+            change(partial,day(0),'pending','partial')
+            change(done,day(0),'pending','completed');assert task(done)['completed_at']
+            change(done,day(0),'completed','pending');assert not task(done)['completed_at']
+            change(done,day(0),'pending','completed')
+            # All combinations of weekend settings affect explicit Ctrl.
+            for fri,sat,target in [(False,False,3),(True,False,1),(False,True,2),(True,True,1)]:
+                act('settings',near_hours=24,rollover_friday=fri,rollover_saturday=sat)
+                act('treated_next',id=ctrl);assert task(ctrl)['planned']==day(target) and hist(ctrl)==[(day(0),'treated')]
+                assert task(ctrl)['start_time']=='13:00' and task(ctrl)['end_time']=='13:30'
+                act('undo');assert hist(ctrl)==[(day(0),'pending')]
+            act('settings',near_hours=24,rollover_friday=False,rollover_saturday=False)
+            before=task(blocked),hist(blocked),q('SELECT id FROM undo_log')
+            reject(lambda:act('treated_next',id=blocked));assert (task(blocked),hist(blocked),q('SELECT id FROM undo_log'))==before
+            reject(lambda:act('treated_schedule',id=blocked,source_day=day(0),day=day(3)));assert (task(blocked),hist(blocked),q('SELECT id FROM undo_log'))==before
+            act('treated_next',id=ctrl);act('treated_schedule',id=alt,source_day=day(0),day=day(4))
+            assert task(alt)['planned']==day(4) and hist(alt)==[(day(0),'treated')]
+            assert task(alt)['deadline']==day(10)+'T18:00' and task(alt)['reminder_at']==day(9)+'T09:00'
+            # Category changes use required hours and keep the optional deadline.
+            act('task_add',title='convert',category_id=1,planned=day(0),priority='normal',notes='keep',deadline=day(10)+'T18:00')
+            i=q("SELECT id FROM tasks WHERE title='convert'")[0]['id']
+            edit=dict(id=i,title='convert',category_id=cat,planned=day(0),priority='normal',notes='keep',deadline=day(10)+'T18:00',start_time='17:00',end_time='17:30')
+            act('task_edit',**edit);assert task(i)['category_id']==cat and task(i)['start_time']=='17:00'
+            act('task_edit',**dict(edit,category_id=1,start_time=None,end_time=None));assert task(i)['category_id']==1 and task(i)['start_time'] is None
+            act('undo');assert task(i)['category_id']==cat and task(i)['deadline']==day(10)+'T18:00'
+            config(True);use('b');config(False);use('a');advance(3)
+            for t,st in [(normal,'pending'),(waiting,'pending'),(partial,'partial'),(done,'completed'),(blocked,'pending')]:
+                assert task(t)['planned']==day(0) and hist(t)==[(day(0),st)],(t,hist(t))
+                assert not any(x['id']==t for x in state(day(3))['tasks'])
+            # Past status corrections remain on the original day. Pending records
+            # on explicitly moved diary tasks must survive sync, including waiting.
+            change(normal,day(0),'pending','partial');assert task(normal)['planned']==day(0)
+            change(ctrl,day(0),'treated','pending');assert hist(ctrl)==[(day(0),'pending'),(day(3),'pending')]
+            change(waiting,day(0),'pending','treated');change(waiting,day(0),'treated','pending')
+            change(done,day(0),'completed','partial');assert task(done)['planned']==day(3) and not task(done)['completed_at']
+            assert hist(done)==[(day(0),'partial'),(day(3),'pending')]
+            sync();use('b');sync()
+            for t,expected in [(normal,[(day(0),'partial')]),(waiting,[(day(0),'pending')]),(ctrl,[(day(0),'pending'),(day(3),'pending')]),(done,[(day(0),'partial'),(day(3),'pending')]),(alt,[(day(0),'treated')])]:
+                assert hist(t)==expected,(t,hist(t),expected)
+            advance(5)
+            assert task(ctrl)['planned']==day(3) and task(alt)['planned']==day(4) and task(done)['planned']==day(3)
+            assert hist(alt)==[(day(0),'treated'),(day(4),'pending')]
+            # Extended day allows editing the original diary appointment.
+            act('extended_day',day=day(0));assert any(t['id']==normal for t in state(day(0))['tasks'])
+            change(normal,day(0),'partial','treated');assert task(normal)['planned']==day(0)
+            act('extended_day',day=None);assert not any(t['id']==normal for t in state(day(5))['tasks'])
+            sync();use('a');sync();assert hist(normal)==[(day(0),'treated')]
+            for n in ('a','b'):
+                use(n);assert q('PRAGMA integrity_check')==[{'integrity_check':'ok'}] and not q('PRAGMA foreign_key_check')
+    finally:api.DATA,api.DB,api.today,api.now=original
+    print('PASS: diary current/historical statuses, explicit Ctrl/Alt, all workdays, conflict rollback, category edit/deadline, waiting history, no rollover, undo and two-device sync.')
+
+def test_diary_reminder_eligibility():
+    import sqlite3
+    from reminders import REMINDER_ACTIVE_SQL
+    with contextlib.closing(sqlite3.connect(":memory:")) as c:
+        c.executescript("""CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE tasks(id INTEGER,start_time TEXT,planned TEXT,reminder_at TEXT);
+            INSERT INTO settings VALUES('extended_day','2030-01-13');
+            INSERT INTO tasks VALUES
+              (1,NULL,'2030-01-10','2030-01-10T09:00'),
+              (2,'09:00','2030-01-10','2030-01-10T09:00'),
+              (3,'09:00','2030-01-10','2030-01-14T09:00'),
+              (4,'09:00','2030-01-13','2030-01-13T09:00');""")
+        sql="SELECT id FROM tasks t WHERE "+REMINDER_ACTIVE_SQL+" ORDER BY id"
+        assert c.execute(sql).fetchall()==[(1,),(3,),(4,)]
+        c.execute("UPDATE settings SET value='2030-01-10' WHERE key='extended_day'")
+        assert c.execute(sql).fetchall()==[(1,),(2,),(3,),(4,)]
+    print("PASS: reminder eligibility for normal tasks, explicit later diary reminders, expired appointments and extended day.")
+
 if __name__=="__main__":
     test()
     test_scheduled_treatment()
@@ -1784,3 +1903,6 @@ if __name__=="__main__":
     test_workday_rollover()
 
     test_journal_hide_extended_recovery()
+
+    test_diary_parity()
+    test_diary_reminder_eligibility()

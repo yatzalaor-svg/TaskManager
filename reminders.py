@@ -43,6 +43,13 @@ def default_sound_bytes():
         f.writeframes(struct.pack("<"+"h"*len(samples),*samples))
     return out.getvalue()
 
+# Diary entries do not become active again after their scheduled day ends.
+# A deliberately later reminder is nevertheless an explicit action, and a
+# pinned workday is still active even after calendar midnight.
+REMINDER_ACTIVE_SQL = """(t.start_time IS NULL OR t.planned>=COALESCE(
+    (SELECT value FROM settings WHERE key='extended_day'),date('now','localtime'))
+    OR substr(t.reminder_at,1,10)>t.planned)"""
+
 def run_desktop(api):
     root=tk.Tk()
     root.withdraw()
@@ -164,12 +171,12 @@ def run_desktop(api):
         try:
             if active is not None:
                 with api.LOCK,contextlib.closing(api.connect()) as c:
-                    still=c.execute("SELECT 1 FROM tasks WHERE id=? AND reminder_token=? AND completed_at IS NULL AND deleted_at IS NULL AND (start_time IS NULL OR planned>=date('now','localtime'))",active).fetchone()
+                    still=c.execute(f"SELECT 1 FROM tasks t WHERE id=? AND reminder_token=? AND completed_at IS NULL AND deleted_at IS NULL AND {REMINDER_ACTIVE_SQL}",active).fetchone()
                 if not still: dismiss()
             if current is None:
                 with api.LOCK,contextlib.closing(api.connect()) as c:
-                    r=c.execute("""SELECT t.*,k.name category_name FROM tasks t JOIN categories k ON k.id=t.category_id
-                       WHERE t.completed_at IS NULL AND t.deleted_at IS NULL AND (k.diary=0 OR t.planned>=date('now','localtime')) AND t.reminder_at<=? AND t.reminder_token IS NOT NULL
+                    r=c.execute(f"""SELECT t.*,k.name category_name FROM tasks t JOIN categories k ON k.id=t.category_id
+                       WHERE t.completed_at IS NULL AND t.deleted_at IS NULL AND {REMINDER_ACTIVE_SQL} AND t.reminder_at<=? AND t.reminder_token IS NOT NULL
                        AND NOT EXISTS(SELECT 1 FROM reminder_delivered x WHERE x.token=t.reminder_token)
                        ORDER BY t.reminder_at,t.id LIMIT 1""",(api.stamp(),)).fetchone()
                     if r:
