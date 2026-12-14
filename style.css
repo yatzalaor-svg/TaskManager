@@ -196,8 +196,8 @@ main{max-width:1440px;padding:12px 14px}
 
 /* Independent task duplication and aligned compact icon controls */
 .category-actions{grid-template-columns:24px 24px 49px 30px}
-.task .actions{grid-template-columns:30px 24px 24px 49px 30px}
-.task .actions:has(.treated){grid-template-columns:68px 64px 30px 24px 24px 49px 30px}
+.task .actions{grid-template-columns:30px 24px 24px 49px max-content 30px}
+.task .actions:has(.treated){grid-template-columns:68px 64px 30px 24px 24px 49px max-content 30px}
 .row-icon{display:inline-flex;align-items:center;justify-content:center}
 .row-icon svg{width:16px;height:16px;display:block;pointer-events:none}
 .remove-icon{color:#ac4141}
@@ -245,6 +245,8 @@ main{max-width:1440px;padding:12px 14px}
 .task-status-button:hover{text-decoration:underline}
 .journal-history{font-size:17px;line-height:1;color:#475c70;border:0;background:transparent;padding:2px 5px;flex:none}
 .journal-history:hover{background:#dce7f0}
+/* Match the journal history button without changing existing task action sizes. */
+.task .actions .journal-history{padding:2px 5px;line-height:1;border-radius:7px;height:auto;align-self:center}
 #taskHistoryDialog{width:70vw;max-width:calc(100vw - 24px);height:min(75vw,90vh);max-height:90vh;padding:18px}
 .task-history-header{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .task-history-header h2{margin:0}

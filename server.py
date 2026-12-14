@@ -23,7 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 import webbrowser
 import urllib.request
 
-VERSION = "6.4.10"
+VERSION = "6.4.11"
 import sync_engine as sync
 import updates
 import subprocess
@@ -1064,8 +1064,14 @@ def act(c,p):
         elif a in ("treated","treated_partial","treated_next"):
             if a=="treated_next":
                 c.execute("UPDATE daily SET status='treated',event_at=COALESCE(event_at,?),hidden=0 WHERE day=? AND task_id=?",(event,target,r["id"]))
-                # For retrospective actions, do not move a task back into an elapsed day.
-                nxt=(dt.date.fromisoformat(target)+dt.timedelta(days=1)).isoformat()
+                # Follow the same eligible days as automatic rollover.
+                nxt=next_rollover_day(target,rollover_options(c))
+                # An extended day may already have pending gap rows (e.g. after
+                # a change of work-day settings). Preserve real intervening treatment.
+                if pin and c.execute("SELECT 1 FROM daily WHERE task_id=? AND day>? AND day<? AND (status!='pending' OR event_at IS NOT NULL) LIMIT 1",(r["id"],target,nxt)).fetchone():
+                    raise ValueError("קיימים רישומי טיפול בין התאריכים. לא ניתן לדלג עליהם בהעברה זו.")
+                if pin and nxt>(dt.date.fromisoformat(target)+dt.timedelta(days=1)).isoformat():
+                    c.execute("DELETE FROM daily WHERE task_id=? AND day>? AND day<? AND hidden=0",(r["id"],target,nxt))
                 if pin and r["planned"]>nxt:
                     if c.execute("SELECT 1 FROM daily WHERE task_id=? AND day>? AND (status!='pending' OR event_at IS NOT NULL) LIMIT 1",(r["id"],target)).fetchone():
                         raise ValueError("קיימים רישומי טיפול מאוחרים יותר; לא ניתן להעביר את המשימה לאחור.")

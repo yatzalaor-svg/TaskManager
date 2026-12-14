@@ -1544,6 +1544,13 @@ def test_workday_rollover():
                 clock[0]=thu;use(f"combo-{f}-{s}")
                 assert flags()==(False,False)
                 if f or s:settings(f,s)
+                # Ctrl uses the next eligible day, including all four flag combinations.
+                ctrl=add("ctrl")
+                act("treated_next",id=ctrl,view_day=day(0))
+                dest=1 if f else 2 if s else 3
+                assert planned(ctrl)==day(dest) and journal(ctrl)==[(day(0),"treated")]
+                act("undo")
+                assert planned(ctrl)==day(0) and journal(ctrl)==[(day(0),"pending")]
                 normal=add("normal");waiting=add("waiting",priority="waiting")
                 friday=add("manual friday",1);sat=add("manual saturday",2)
                 act("category_add",name="Diary",diary=True)
@@ -1574,13 +1581,32 @@ def test_workday_rollover():
             advance(7);settings(True,False);advance(8)
             assert planned(i)==day(8)
             advance(9);assert planned(i)==day(10)
-            # Explicit Ctrl/Alt and manual planning are not automatic rollover.
+            # Ctrl respects work days; explicit Alt/manual planning remains unrestricted.
             clock[0]=thu;use("explicit")
-            i=add("ctrl");act("treated_next",id=i);assert planned(i)==day(1)
+            i=add("ctrl");act("treated_next",id=i);assert planned(i)==day(3)
             j=add("alt");act("treated_schedule",id=j,day=day(2),source_day=day(0));assert planned(j)==day(2)
-            advance(1);assert planned(i)==day(1) and planned(j)==day(2)
+            advance(1);assert planned(i)==day(3) and planned(j)==day(2)
             # Undo of a settings save is forward-only like any other save.
             settings(True,True);act("undo");assert flags()==(False,False)
+            # Extended Thursday, after Friday rollover and a change of work days.
+            clock[0]=thu;use("extended-weekend")
+            settings(True,True)
+            e=add("extended transfer");handled=add("handled Friday")
+            advance(1);act("treated",id=handled)
+            settings(False,False);act("extended_day",day=day(0))
+            assert journal(e)==[(day(0),"pending"),(day(1),"pending")]
+            act("treated_next",id=e,view_day=day(0))
+            assert planned(e)==day(3) and journal(e)==[(day(0),"treated")]
+            act("undo")
+            assert planned(e)==day(1) and journal(e)==[(day(0),"pending"),(day(1),"pending")]
+            before=journal(handled)
+            try:act("treated_next",id=handled,view_day=day(0))
+            except ValueError:pass
+            else:raise AssertionError("intervening actual treatment must not be discarded")
+            assert journal(handled)==before and planned(handled)==day(1)
+            act("treated_next",id=e,view_day=day(0));act("extended_day",day=None)
+            advance(3)
+            assert planned(e)==day(3) and journal(e)==[(day(0),"treated"),(day(3),"pending")]
             # Shared flags are independent sync entities; both edits merge.
             clock[0]=thu;use("a");i=add("shared")
             configure(True);use("b");configure(False);assert flags()==(False,False)

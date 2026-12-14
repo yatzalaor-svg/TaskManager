@@ -1,4 +1,4 @@
-"""Browser regression tests for 6.4.10; run with Playwright and Chromium installed.
+"""Browser regression tests for 6.4.11; run with Playwright and Chromium installed.
 No runtime dependencies are added to Task Manager. All data is temporary.
 """
 import contextlib
@@ -63,6 +63,14 @@ def make_page(browser, root, states, version, storage=None):
             if params.get("work_visibility")==["1"]:
                 data["work_visibility"]=api.read_work_visibility()
             return {"status":200,"data":data,"version":version}
+        if u.path=="/api/task-history":
+            i=int(parse_qs(u.query)["id"][0])
+            entries=[r for state in states.values() for r in state["daily"] if r["task_id"]==i]
+            return {"status":200,"data":{"title":entries[0]["title"],"history":entries},"version":version}
+        if u.path=="/api/action":
+            payload=json.loads(options["body"])
+            assert payload["action"] in ("treated_next","treated_schedule"), payload
+            return {"status":200,"data":dict(states[payload["view_day"]],version=version),"version":version}
         if u.path=="/api/work-visibility":
             return {"status":200,"data":api.save_work_visibility(json.loads(options["body"])),"version":version}
         if u.path=="/api/version":
@@ -83,8 +91,9 @@ def make_page(browser, root, states, version, storage=None):
           let items={...stored};
           Object.defineProperty(window,'localStorage',{configurable:true,value:{getItem:k=>items[k]??null,setItem:(k,v)=>{items[k]=String(v);void window.tmStore(k,String(v))}}});
           Object.defineProperty(window,'sessionStorage',{configurable:true,value:{getItem:()=>null,setItem:()=>{}}});
-          window.__holdNext=false;window.__release=null;
+          window.__holdNext=false;window.__release=null;window.__tmCalls=[];
           window.fetch=async (url,opts={})=>{
+            window.__tmCalls.push({url,body:opts.body?JSON.parse(opts.body):null});
             if(window.__holdNext && url.startsWith('/api/state')) {
               window.__holdNext=false;
               await new Promise(resolve=>{window.__release=resolve});
@@ -105,6 +114,55 @@ def run(old_root=None):
         browser=pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH") or shutil.which("chromium") or None,args=["--no-sandbox"])
         ctx,page,errors,requests,initialize=make_page(browser,ROOT,states,api.VERSION)
         assert page.locator(".task[data-task]").count()==200
+        # All active rows have the same on-demand history control as the journal.
+        assert page.locator(".task .journal-history").count()==200
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url.startsWith('/api/task-history')).length")==0
+        row=page.locator(".task").first
+        taskid=row.get_attribute("data-task")
+        hb=row.get_by_role("button",name="היסטוריית טיפול במשימה")
+        xb=row.locator(".remove-icon")
+        assert hb.bounding_box()["x"]>xb.bounding_box()["x"]+xb.bounding_box()["width"]
+        assert row.locator(".actions").evaluate("e=>getComputedStyle(e).gridTemplateColumns.split(' ').filter(x=>x!=='').length")==8
+        css="e=>{const s=getComputedStyle(e);return ['fontSize','lineHeight','color','backgroundColor','borderTopWidth','borderRadius','padding','height','width'].map(k=>s[k])}"
+        appearance=hb.evaluate(css)
+        hb.click()
+        page.wait_for_function("document.querySelectorAll('#taskHistoryRows .task-history-entry').length>0")
+        assert page.locator("#taskHistoryPurge").evaluate("e=>e.hidden")
+        contents=page.locator("#taskHistoryRows").inner_text()
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url.startsWith('/api/task-history')).at(-1).url")=="/api/task-history?id="+taskid
+        page.locator('#taskHistoryDialog [data-close]').click()
+        page.locator("#historyTab").click()
+        jh=page.locator(f'.journal-row[data-task="{taskid}"] .journal-history')
+        assert jh.evaluate(css)==appearance,(jh.evaluate(css),appearance)
+        jh.click()
+        page.wait_for_function("document.querySelectorAll('#taskHistoryRows .task-history-entry').length>0")
+        assert page.locator("#taskHistoryRows").inner_text()==contents
+        page.locator('#taskHistoryDialog [data-close]').click()
+        page.locator("#workTab").click()
+        # History read does not enable purge or send any mutation; Ctrl+X still warns.
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url==='/api/action').length")==0
+        xb.click(modifiers=["Control"])
+        page.wait_for_function("!document.getElementById('taskHistoryPurgeConfirm').disabled")
+        assert not page.locator("#taskHistoryPurge").evaluate("e=>e.hidden")
+        page.locator('#taskHistoryDialog [data-close]').click()
+        # Thursday: all independent settings; the date picker still allows Friday.
+        treat=row.locator(".treated")
+        for f,s,expected in [(False,False,"2026-12-14"),(True,False,"2026-12-13"),(False,True,"2026-12-13"),(True,True,"2026-12-12")]:
+            page.evaluate("([f,s])=>{S.rollover_friday=f;S.rollover_saturday=s}",[f,s])
+            treat.click(modifiers=["Alt"])
+            assert page.locator("#dateNative").input_value()==expected
+            page.locator('#dateDialog [data-close]').click()
+        page.evaluate("S.rollover_friday=false;S.rollover_saturday=false;S.extended_day='2026-12-10';S.calendar_today='2026-12-11'")
+        treat.click(modifiers=["Alt"])
+        assert page.locator("#dateNative").input_value()=="2026-12-14"
+        page.locator("#dateManual").fill("11/12/2026")
+        page.locator('#dateForm button[type="submit"]').click()
+        page.wait_for_function("!busy")
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url==='/api/action').at(-1).body.day")=="2026-12-11"
+        treat.click(modifiers=["Control"])
+        page.wait_for_function("!busy")
+        assert page.evaluate("window.__tmCalls.filter(x=>x.url==='/api/action').at(-1).body.action")=="treated_next"
+        print("PASS: per-row history layout, identical dialog/style, read-only and lazy fetch, purge protection, Ctrl and four Alt defaults, extended-day and manual weekend selection")
         # Native clicks, then entirely new browser context (new port/origin):
         # the server-side preference file survives even without browser storage.
         for i in IDS:

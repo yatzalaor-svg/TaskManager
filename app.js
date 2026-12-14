@@ -1,5 +1,5 @@
  "use strict";
-const VERSION="6.4.10";
+const VERSION="6.4.11";
 let accessToken="";
 try{
  const fromLaunch=new URLSearchParams(location.hash.slice(1)).get("access");
@@ -345,12 +345,19 @@ function showCategoryDates(dates,categoryId){
  for(const d of dates||[])box.append(btn(fmt(d,true),async()=>{$("categoryDatesDialog").close();changeTab("work");if($("byPriority").checked){$("byPriority").checked=false;saveWorkVisibility()}await load(d);document.querySelector(`.category[data-cat="${categoryId}"]`)?.scrollIntoView({block:"start"})},"category-date-option"));
  $("categoryDatesDialog").showModal();
 }
+// Same eligible days as server.py next_rollover_day; manual dates remain unrestricted.
+function nextTreatmentDay(day){
+ let next=shift(day,1);
+ while((dateObj(next).getUTCDay()===5&&!S.rollover_friday)||(dateObj(next).getUTCDay()===6&&!S.rollover_saturday))next=shift(next,1);
+ return next;
+}
 function treatmentButtonStatus(t){return viewDay>S.today&&!t.action_day?"pending":t.status}
 function treatTask(t,e){
  if(t.diary&&(e.altKey||e.ctrlKey)){toast("משימת יומן אינה מועברת ליום אחר. לסימון נדרש המשך לחץ Shift.");return}
  if(e.altKey){
   const source=S.extended_day||S.today, min=shift(source,1)>S.today?shift(source,1):S.today;
-  const defaultDay=shift(source,2)>min?shift(source,2):min;
+  const next=nextTreatmentDay(nextTreatmentDay(source));
+  const defaultDay=next>min?next:min;
   const originView=viewDay;
   openDate(defaultDay,d=>action("treated_schedule",{id:t.id,day:d,source_day:source},originView),min,null,"טופל היום — לאיזה יום להעביר?");
   return;
@@ -428,13 +435,13 @@ function renderTask(t,j,len){
  add(main,title,meta,notes);
  const ac=el("div","actions");
  if(viewDay>=S.today){
-  add(ac,btn(["treated","partial"].includes(treatmentButtonStatus(t))?"ביטול טיפול":"טופל היום",e=>treatTask(t,e),"small treated",t.diary?"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך. משימת יומן אינה עוברת ליום אחר.":"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך (נשאר היום). Ctrl + לחיצה: נדרש המשך והעבר למחר. Alt + לחיצה: נדרש המשך והעבר לתאריך לבחירה."),btn("✓ הושלם",e=>completeNow(t,e),"small complete","לחיצה רגילה: הושלם. Ctrl + לחיצה: הושלם והוסף לרשימת המשימות להמשך בעתיד."));
+  add(ac,btn(["treated","partial"].includes(treatmentButtonStatus(t))?"ביטול טיפול":"טופל היום",e=>treatTask(t,e),"small treated",t.diary?"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך. משימת יומן אינה עוברת ליום אחר.":"לחיצה רגילה: טופלה, טרם הושלמה / ביטול טיפול. Shift + לחיצה: טופל, נדרש המשך (נשאר היום). Ctrl + לחיצה: נדרש המשך והעבר ליום העבודה הבא לפי ההגדרות. Alt + לחיצה: נדרש המשך והעבר לתאריך לבחירה."),btn("✓ הושלם",e=>completeNow(t,e),"small complete","לחיצה רגילה: הושלם. Ctrl + לחיצה: הושלם והוסף לרשימת המשימות להמשך בעתיד."));
  }
  let up=btn("↑",()=>moveTask(t,-1),"iconbtn","העלאת משימה"),down=btn("↓",()=>moveTask(t,1),"iconbtn","הורדת משימה");
  const blocked=!canReorder();
  up.disabled=!!t.diary||(!blocked&&j===0);down.disabled=!!t.diary||(!blocked&&j===len-1);
  if(blocked){up.classList.add("reorder-blocked");down.classList.add("reorder-blocked")}
- add(ac,rowIcon("duplicate",()=>openDuplicate(t),"שכפל משימה"),up,down,btn("עריכה",()=>openEditor(t),"small"),rowIcon("remove",e=>e.ctrlKey?openTaskHistory(t,true,true):action("task_delete",{id:t.id,from_work:true}),t.priority==="waiting"?"הסרה רגילה: ללא רישום אם לא טופלה; אחרת כמו משימה רגילה. Ctrl + לחיצה: מחיקה לצמיתות":"הסרה רגילה: שמירה ביומן. Ctrl + לחיצה: מחיקה לצמיתות מכל הימים ומהארכיון"));
+ add(ac,rowIcon("duplicate",()=>openDuplicate(t),"שכפל משימה"),up,down,btn("עריכה",()=>openEditor(t),"small"),btn("↺",()=>openTaskHistory(t,false,true),"journal-history","היסטוריית טיפול במשימה"),rowIcon("remove",e=>e.ctrlKey?openTaskHistory(t,true,true):action("task_delete",{id:t.id,from_work:true}),t.priority==="waiting"?"הסרה רגילה: ללא רישום אם לא טופלה; אחרת כמו משימה רגילה. Ctrl + לחיצה: מחיקה לצמיתות":"הסרה רגילה: שמירה ביומן. Ctrl + לחיצה: מחיקה לצמיתות מכל הימים ומהארכיון"));
  return add(row,handle("task",t.id,t.priority,!!t.diary),main,t.diary?scheduleRange(t.start_time,t.end_time):null,ac)
 }
 function purgeButton(t){return btn("×",()=>openTaskHistory(t,true,false,true),"journal-delete","מחיקה לצמיתות מכל הימים ומהארכיון לאחר אישור")}
