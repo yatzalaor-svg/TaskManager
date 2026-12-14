@@ -196,8 +196,8 @@ main{max-width:1440px;padding:12px 14px}
 
 /* Independent task duplication and aligned compact icon controls */
 .category-actions{grid-template-columns:24px 24px 49px 30px}
-.task .actions{grid-template-columns:30px 24px 24px 49px max-content 30px}
-.task .actions:has(.treated){grid-template-columns:68px 64px 30px 24px 24px 49px max-content 30px}
+.task .actions{grid-template-columns:30px 24px 24px 49px 30px}
+.task .actions:has(.treated){grid-template-columns:30px 68px 64px 30px 24px 24px 49px 30px}
 .row-icon{display:inline-flex;align-items:center;justify-content:center}
 .row-icon svg{width:16px;height:16px;display:block;pointer-events:none}
 .remove-icon{color:#ac4141}
@@ -380,3 +380,8 @@ main{max-width:1440px;padding:12px 14px}
 .future-list-row{display:flex;align-items:center;gap:6px}
 .future-list-row .future-option{flex:1;min-width:0}
 .future-list-row .iconbtn,.future-list-row .journal-delete{flex-shrink:0}
+
+
+.history-icon{color:#2b6fb0}
+.task .actions .history-icon{background:#fff;border-color:#cbd5df}
+.task .actions .history-icon:hover{background:#eef4f4}

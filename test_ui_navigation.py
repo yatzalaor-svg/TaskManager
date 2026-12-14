@@ -1,4 +1,4 @@
-"""Browser regression tests for 6.4.11; run with Playwright and Chromium installed.
+"""Browser regression tests for 6.4.12; run with Playwright and Chromium installed.
 No runtime dependencies are added to Task Manager. All data is temporary.
 """
 import contextlib
@@ -114,17 +114,20 @@ def run(old_root=None):
         browser=pw.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH") or shutil.which("chromium") or None,args=["--no-sandbox"])
         ctx,page,errors,requests,initialize=make_page(browser,ROOT,states,api.VERSION)
         assert page.locator(".task[data-task]").count()==200
-        # All active rows have the same on-demand history control as the journal.
-        assert page.locator(".task .journal-history").count()==200
+        # All active rows have the same on-demand history control as the journal, now as an icon button beside "טופל היום".
+        assert page.locator(".task .history-icon").count()==200
         assert page.evaluate("window.__tmCalls.filter(x=>x.url.startsWith('/api/task-history')).length")==0
         row=page.locator(".task").first
         taskid=row.get_attribute("data-task")
         hb=row.get_by_role("button",name="היסטוריית טיפול במשימה")
         xb=row.locator(".remove-icon")
-        assert hb.bounding_box()["x"]>xb.bounding_box()["x"]+xb.bounding_box()["width"]
+        treat=row.locator(".treated")
+        assert hb.bounding_box()["x"]>treat.bounding_box()["x"]+treat.bounding_box()["width"]
+        assert xb.bounding_box()["x"]<hb.bounding_box()["x"]
         assert row.locator(".actions").evaluate("e=>getComputedStyle(e).gridTemplateColumns.split(' ').filter(x=>x!=='').length")==8
         css="e=>{const s=getComputedStyle(e);return ['fontSize','lineHeight','color','backgroundColor','borderTopWidth','borderRadius','padding','height','width'].map(k=>s[k])}"
-        appearance=hb.evaluate(css)
+        xCss=xb.evaluate(css)
+        assert hb.evaluate("e=>getComputedStyle(e).backgroundColor")==xCss[3]
         hb.click()
         page.wait_for_function("document.querySelectorAll('#taskHistoryRows .task-history-entry').length>0")
         assert page.locator("#taskHistoryPurge").evaluate("e=>e.hidden")
@@ -133,7 +136,7 @@ def run(old_root=None):
         page.locator('#taskHistoryDialog [data-close]').click()
         page.locator("#historyTab").click()
         jh=page.locator(f'.journal-row[data-task="{taskid}"] .journal-history')
-        assert jh.evaluate(css)==appearance,(jh.evaluate(css),appearance)
+        # The work-tab control now uses an icon-button style; the journal keeps its compact button style.
         jh.click()
         page.wait_for_function("document.querySelectorAll('#taskHistoryRows .task-history-entry').length>0")
         assert page.locator("#taskHistoryRows").inner_text()==contents
@@ -162,7 +165,7 @@ def run(old_root=None):
         treat.click(modifiers=["Control"])
         page.wait_for_function("!busy")
         assert page.evaluate("window.__tmCalls.filter(x=>x.url==='/api/action').at(-1).body.action")=="treated_next"
-        print("PASS: per-row history layout, identical dialog/style, read-only and lazy fetch, purge protection, Ctrl and four Alt defaults, extended-day and manual weekend selection")
+        print("PASS: per-row history icon layout, identical history contents, read-only and lazy fetch, purge protection, Ctrl and four Alt defaults, extended-day and manual weekend selection")
         # Native clicks, then entirely new browser context (new port/origin):
         # the server-side preference file survives even without browser storage.
         for i in IDS:
